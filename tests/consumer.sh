@@ -7,9 +7,9 @@ esac
 cd "$(dirname "$0")/.."
 . ./tests/environment.sh
 
-mkdir -p "$work/source/hemogram/src" "$work/source/client"
+mkdir -p "$work/source/hemogram" "$work/source/client"
 cp package.blood "$work/source/hemogram/"
-cp src/lib.blood "$work/source/hemogram/src/"
+cp -R src "$work/source/hemogram/"
 cp package.lock "$work/source/"
 cp examples/basic.blood.example "$work/source/client/version_tests.blood"
 cat > "$work/source/workspace.blood" <<'EOF'

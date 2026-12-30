@@ -1,0 +1,110 @@
+namespace hemogram
+
+priv struct ObservedLog {
+    level: std.log.Level
+    target: str
+    fields: u64
+    sink: str
+}
+
+priv shareable service ObservedLogs {
+    fn snapshot() -> Vec<ObservedLog>
+}
+
+priv fn release_observed_logs(move events: std.sync.Mutex<Vec<ObservedLog>>) {
+    let _ = std.sync.Mutex.into_inner(move events)
+}
+
+priv layer ObserveLogs(plan: Plan): std.Log, ObservedLogs {
+    let events: std.sync.Mutex<Vec<ObservedLog>> = std.sync.Mutex.new(Vec.new<ObservedLog>())
+    defer release_observed_logs(move events)
+
+    fn enabled(level: std.log.Level, target: str) -> bool { accepts(plan, level, target) }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, _msg: str, fields: [std.log.Field]) {
+        let destination = address(target)
+        events.with { mut entries =>
+            for route in plan.routes {
+                if decide(route, destination, level) != .Send { continue }
+                entries.push(ObservedLog {
+                    level, target: destination.source.to_owned(), fields: fields.len(), sink: route.sink.clone()
+                })
+            }
+        }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>,
+                  _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+    fn snapshot() -> Vec<ObservedLog> { events.with { mut entries => entries.clone() } }
+}
+
+test "logger derivation is immutable and preserves all five levels" {
+    let parent = logger("shop")
+    let audit = parent.child("payment").on("audit")
+    let switched = audit.on("app")
+    assert parent.on("audit").child("payment").target == audit.target
+    let plan = Plan.new([
+        Route { sink: "console", filter: log.Filter.Spec.level(.Trace) },
+        Route { sink: "receipts", channel: "audit", filter: log.Filter.Spec.level(.Trace) }
+    ])?
+    let events = provide { ObserveLogs(plan) } {
+        parent.trace("trace")
+        audit.debug("debug", [.Str("currency", "EUR")])
+        audit.info("info")
+        switched.warn("warn", [.Uint("amount", 925)])
+        switched.error("error")
+        ObservedLogs.snapshot()
+    }
+    assert events.len() == 5
+    assert events[0].level == .Trace && events[0].target == "shop" && events[0].fields == 0
+    assert events[1].level == .Debug && events[1].target == "shop.payment" && events[1].fields == 1
+    assert events[2].level == .Info && events[2].target == "shop.payment" && events[2].fields == 0
+    assert events[3].level == .Warn && events[3].target == "shop.payment" && events[3].fields == 1
+    assert events[4].level == .Error && events[4].target == "shop.payment" && events[4].fields == 0
+    assert events[0].sink == "console" && events[1].sink == "receipts" && events[2].sink == "receipts"
+    assert events[3].sink == "console" && events[4].sink == "console"
+}
+
+test "logger null provider disables all levels" {
+    provide { std.Log.Null } {
+        let log = logger("shop")
+        let levels: [std.log.Level; 5] = [.Trace, .Debug, .Info, .Warn, .Error]
+        for level in levels { assert !log.enabled(level) }
+        log.error("ignored event")
+    }
+}
+
+test "addresses decode a single header and preserve literal targets" {
+    assert address("").channel == "app" && address("").source == ""
+    assert address("shop").channel == "app" && address("shop").source == "shop"
+    assert address("@audit/shop").channel == "audit" && address("@audit/shop").source == "shop"
+    let literal = address(logger("@audit/shop").target)
+    assert literal.channel == "app" && literal.source == "@audit/shop"
+    assert address("@audit").channel == "" && address("@/shop").channel == ""
+    assert address(logger("shop").on("").target).channel == ""
+    assert address(logger("shop").on("bad/channel").target).channel == ""
+    assert address(logger("").on("audit").target).source == ""
+}
+
+test "native and literal targets reach only their selected channel" {
+    let plan = Plan.new([Route { sink: "app" }, Route { sink: "receipt", channel: "audit" }])?
+    let events = provide { ObserveLogs(plan) } {
+        std.Log.info("empty target")
+        std.Log.log(.Info, "shop", "plain target")
+        std.Log.log(.Info, "@audit/shop", "audit target")
+        logger("@audit/shop").info("literal target")
+        std.Log.log(.Info, "@/shop", "empty channel")
+        std.Log.log(.Info, "@audit", "missing separator")
+        std.Log.log(.Info, "@unknown/shop", "unknown channel")
+        logger("shop").on("audit/shop").info("invalid channel")
+        logger("").on("audit").info("explicit empty source")
+        ObservedLogs.snapshot()
+    }
+    assert events.len() == 5
+    assert events[0].target == "" && events[0].sink == "app"
+    assert events[1].target == "shop" && events[1].sink == "app"
+    assert events[2].target == "shop" && events[2].sink == "receipt"
+    assert events[3].target == "@audit/shop" && events[3].sink == "app"
+    assert events[4].target == "" && events[4].sink == "receipt"
+}

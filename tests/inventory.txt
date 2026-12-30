@@ -1,1 +1,8 @@
+hemogram.addresses decode a single header and preserve literal targets
+hemogram.explanations guards and delivery agree without evaluating disabled fields
 hemogram.hemogram package version
+hemogram.logger derivation is immutable and preserves all five levels
+hemogram.logger null provider disables all levels
+hemogram.native and literal targets reach only their selected channel
+hemogram.route filters honor namespace boundaries precedence and ties
+hemogram.route plans validate defaults pairs and keys

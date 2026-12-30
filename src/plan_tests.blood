@@ -1,0 +1,80 @@
+namespace hemogram
+
+test "route plans validate defaults pairs and keys" {
+    let route = Route { sink: "console" }
+    assert route.channel == "app" && route.keep.is_empty()
+    assert route.filter.matches(.Info, "shop") && !route.filter.matches(.Debug, "shop")
+    let empty = Plan.new([])?
+    assert empty.routes.is_empty()
+    assert empty.explain(logger("shop"), .Error).is_empty() && !accepts(empty, .Error, "shop")
+    let distinct = Plan.new([route, Route { sink: "json" }, Route { channel: "audit", sink: "json" }])?
+    assert distinct.routes.len() == 3
+
+    assert (try Plan.new([Route { sink: "console" }, Route { sink: "console" }])) is .Err(.DuplicateRoute)
+    assert (try Plan.new([Route { sink: "" }])) is .Err(.BadName)
+    assert (try Plan.new([Route { sink: "console", channel: "" }])) is .Err(.BadName)
+    assert (try Plan.new([Route { sink: "console", channel: "bad/channel" }])) is .Err(.BadName)
+    assert (try Plan.new([Route { sink: "console", keep: ["same", "same"] }])) is .Err(.BadKey)
+    assert (try Plan.new([Route { sink: "console", keep: [""] }])) is .Err(.BadKey)
+    assert (try Plan.new([Route { sink: "console", keep: ["channel"] }])) is .Err(.BadKey)
+}
+
+test "route filters honor namespace boundaries precedence and ties" {
+    let plan = Plan.new([
+        Route { sink: "console", filter: log.Filter.Spec.parse("warn,shop.payment=trace,shop.payment=debug,shop.payment.card=error") },
+        Route { sink: "json", filter: log.Filter.Spec.parse("warn,shop.payment=debug") }
+    ])?
+    for source in ["shop.payment", "shop.payment.bank", "shop.payment/bank", "shop.payment:bank"] {
+        assert plan.explain(logger(source), .Debug)[0].decision == .Send
+        assert plan.explain(logger(source), .Trace)[0].minimum is .Some(.Debug)
+        assert plan.explain(logger(source), .Trace)[0].decision == .BelowLevel
+    }
+    for source in ["shop.payments", "shop.Payment", "shop.payment-bank"] {
+        assert plan.explain(logger(source), .Debug)[0].decision == .BelowLevel
+        assert plan.explain(logger(source), .Debug)[0].minimum is .Some(.Warn)
+    }
+    let card = plan.explain(logger("shop.payment.card"), .Debug)
+    assert card[0].decision == .BelowLevel && card[0].minimum is .Some(.Error)
+    assert card[1].decision == .Send && card[1].minimum is .Some(.Debug)
+}
+
+priv fn expensive_fields(mut evaluations: u64) -> [std.log.Field; 1] {
+    evaluations += 1
+    [.Uint("amount", 925)]
+}
+
+test "explanations guards and delivery agree without evaluating disabled fields" {
+    let plan = Plan.new([
+        Route { sink: "console", keep: ["amount"] },
+        Route { sink: "receipt", channel: "audit", keep: ["receipt"] },
+        Route { sink: "json", filter: log.Filter.Spec.level(.Warn), keep: ["amount", "currency"] }
+    ])?
+    let payment = logger("shop.payment")
+    let levels: [std.log.Level; 5] = [.Trace, .Debug, .Info, .Warn, .Error]
+    let evaluations = 0u64
+    provide { ObserveLogs(plan) } {
+        for level in levels {
+            let before = ObservedLogs.snapshot().len()
+            let explained = plan.explain(payment, level)
+            assert ObservedLogs.snapshot().len() == before
+            assert explained.len() == 3 && explained[0].sink == "console"
+            assert explained[1].sink == "receipt" && explained[2].sink == "json"
+            assert explained[0].minimum is .Some(.Info) && explained[2].minimum is .Some(.Warn)
+            assert explained[1].decision == .OtherChannel && explained[1].minimum is .None
+            assert explained[1].keep.is_empty()
+            let sends = Vec.new<str>()
+            for entry in explained {
+                if entry.decision == .Send { sends.push(entry.sink.clone()) }
+                else { assert entry.keep.is_empty() }
+            }
+            assert payment.enabled(level) == !sends.is_empty()
+            if level == .Info { assert explained[0].keep == ["amount"] }
+            if level == .Warn { assert explained[2].keep == ["amount", "currency"] }
+            if payment.enabled(level) { std.Log.log(level, payment.target, "guarded", expensive_fields(mut evaluations)) }
+            let after = ObservedLogs.snapshot()
+            assert after.len() - before == sends.len()
+            for i in 0..sends.len() { assert after[before + i].sink == sends[i] }
+        }
+    }
+    assert evaluations == 3
+}

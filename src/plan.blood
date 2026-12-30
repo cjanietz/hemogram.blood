@@ -1,0 +1,83 @@
+namespace hemogram
+
+/// A destination can subscribe once per channel. Only listed properties pass.
+pub struct Route {
+    pub channel: str = "app"
+    pub sink: str
+    pub filter: log.Filter.Spec = log.Filter.Spec.level(.Info)
+    pub keep: Vec<str> = []
+}
+
+pub struct Plan { priv routes: Vec<Route> }
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadName, DuplicateRoute, BadKey }
+
+/// Validate before binding a plan to std.Log.
+pub fn Plan.new(move routes: Vec<Route>) -> Plan fails { Error } {
+    for i in 0..routes.len() {
+        let route = routes[i]
+        if !valid_channel(route.channel) || route.sink.is_empty() {
+            fail .BadName
+        }
+        for j in 0..i {
+            if routes[j].channel == route.channel && routes[j].sink == route.sink {
+                fail .DuplicateRoute
+            }
+        }
+        let keys = Set.new<str>()
+        for key in route.keep {
+            if key.is_empty() || key == "channel" || !keys.insert(key.clone()) { fail .BadKey }
+        }
+    }
+    Plan { routes: move routes }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Send, BelowLevel, OtherChannel }
+
+priv fn decide(route: Route, a: Address, level: std.log.Level) -> Decision {
+    if route.channel != a.channel { return .OtherChannel }
+    if route.filter.matches(level, a.source) { .Send } else { .BelowLevel }
+}
+
+priv fn accepts(plan: Plan, level: std.log.Level, target: str) -> bool {
+    let a = address(target)
+    for route in plan.routes {
+        if decide(route, a, level) == .Send { return true }
+    }
+    false
+}
+
+pub struct Explanation {
+    pub channel: str
+    pub sink: str
+    pub decision: Decision
+    pub minimum: Option<std.log.Level>
+    pub keep: Vec<str>
+}
+
+// Probe the first-party matcher only for explanations. This keeps its exact
+// separator, precedence and tie rules in one place.
+priv fn minimum(route: Route, a: Address) -> Option<std.log.Level> {
+    if route.channel != a.channel { return .None }
+    let levels: [std.log.Level; 5] = [.Trace, .Debug, .Info, .Warn, .Error]
+    for level in levels {
+        if route.filter.matches(level, a.source) { return .Some(level) }
+    }
+    .None
+}
+
+/// Ask the live routing policy about a hypothetical event without emitting it.
+pub fn Plan.explain(plan: Plan, l: Logger, level: std.log.Level) -> Vec<Explanation> {
+    let a = address(l.target)
+    let out = Vec.new<Explanation>()
+    for route in plan.routes {
+        let decision = decide(route, a, level)
+        out.push(Explanation {
+            channel: route.channel.clone(), sink: route.sink.clone(), decision, minimum: minimum(route, a),
+            keep: if decision == .Send { route.keep.clone() } else { [] }
+        })
+    }
+    move out
+}
