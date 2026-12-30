@@ -1,0 +1,237 @@
+namespace hemogram
+
+pub struct FileConfig {
+    pub sink: str
+    pub path: str
+    pub mode: u32 = 384
+    pub create_parents: bool = false
+    pub max_bytes: u64 = 0
+    pub keep: u8 = 0
+}
+
+pub struct FileStatistics {
+    pub sink: str
+    pub written: u64 = 0
+    pub failed: u64 = 0
+    pub retired: u64 = 0
+    pub rotations: u64 = 0
+    pub last_error: Option<std.sys.IoKind> = .None
+}
+
+pub shareable service FileStats {
+    fn snapshot() -> Vec<FileStatistics>
+}
+
+priv struct FileBinding {
+    config: FileConfig
+    stats: std.sync.Mutex<FileStatistics>
+}
+
+priv fn invalid_file(path: str) -> std.sys.IoError { std.sys.io(.Invalid, path) }
+
+priv fn regular_path(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let info = std.sys.Fs.lstat(path)?
+        if !(info.kind is .File) || info.nlink > 1 { fail invalid_file(path) }
+        .Some(info)
+    } catch { std.sys.IoError { kind: .NotFound, .. } => .None, _ => ? }
+}
+
+priv fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.file_id() is .Some(identity) && b.file_id() == .Some(identity)
+}
+
+priv fn checked_file(fd: std.os.Fd, path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let descriptor = std.sys.Fs.stat_fd(fd)?
+    let .Some(on_disk) = regular_path(path)? else { fail invalid_file(path) }
+    if !(descriptor.kind is .File) || !same_file(descriptor, on_disk) || descriptor.len != on_disk.len {
+        fail invalid_file(path)
+    }
+    descriptor
+}
+
+priv fn open_reader(path: str, expected: std.sys.Stat) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let actual = checked_file(fd, path)?
+    if !same_file(expected, actual) || actual.len != expected.len { fail invalid_file(path) }
+    move fd
+}
+
+priv fn verify_tail(path: str, expected: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if expected.len == 0 { return }
+    let reader = open_reader(path, expected)?
+    defer std.sys.Fs.close_quiet(move reader)
+    let tail = std.bytes.Bytes.with_capacity(1)
+    let count = std.sys.Fs.read_at(reader, expected.len - 1, 1, mut tail)?
+    if count != 1 || tail.view_of()[0] != '\n' { fail std.sys.io(.UnexpectedEof, path) }
+}
+
+priv fn open_append(config: FileConfig) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = regular_path(config.path)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(config.path), .Append, config.mode)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let actual = checked_file(fd, config.path)?
+    if before is .Some(prior) && !same_file(prior, actual) { fail invalid_file(config.path) }
+    verify_tail(config.path, actual)?
+    move fd
+}
+
+priv fn backup_path(path: str, index: u8) -> str { "$path.$index" }
+
+priv fn resolve_file_config(config: FileConfig) -> FileConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    if config.sink.is_empty() || config.path.is_empty() || config.path.contains("\u{0}") || config.mode > 511 {
+        fail invalid_file(config.path)
+    }
+    let .Some(name) = std.path.file_name_view(config.path) else { fail invalid_file(config.path) }
+    if name == "." || name == ".." { fail invalid_file(config.path) }
+    let parent = std.path.parent_view(config.path) ?? "."
+    let parent_dir = if parent.is_empty() { "." } else { parent.to_owned() }
+    if config.create_parents { std.sys.Fs.make_dir_all(parent_dir)? }
+    let canonical = std.sys.Fs.resolve(parent_dir)?
+    let resolved = config.clone()
+    resolved.path = std.path.join(canonical, name.to_owned())
+    move resolved
+}
+
+priv fn bind_files(configs: Vec<FileConfig>) -> Vec<FileBinding> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved = Vec.new<FileConfig>()
+    let names = Set.new<str>()
+    let paths = Set.new<str>()
+    for config in configs {
+        let ready = resolve_file_config(config)?
+        if !names.insert(ready.sink.clone()) || !paths.insert(ready.path.clone()) { fail invalid_file(config.path) }
+        for i in 1u64..(ready.keep.to_u64() + 1) {
+            if !paths.insert(backup_path(ready.path, i.to_u8())) { fail invalid_file(config.path) }
+        }
+        resolved.push(move ready)
+    }
+    let identities = Vec.new<std.sys.FileId>()
+    for config in resolved {
+        let fd = open_append(config)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = checked_file(fd, config.path)?
+        let .Some(identity) = info.file_id() else { fail invalid_file(config.path) }
+        if identities.contains(identity) { fail invalid_file(config.path) }
+        identities.push(identity)
+    }
+    let bindings = Vec.new_linear<FileBinding>()
+    for config in resolved {
+        let stats = std.sync.Mutex.new(FileStatistics { sink: config.sink.clone() })
+        bindings.push_linear(FileBinding { config: config.clone(), stats: move stats })
+    }
+    move bindings
+}
+
+priv fn close_files(move files: Vec<FileBinding>) {
+    files.drain_with() { move file =>
+        let FileBinding { config: _, stats } = move file
+        let _ = std.sync.Mutex.into_inner(move stats)
+    }
+}
+
+priv fn count_file_lines(path: str, info: std.sys.Stat) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_reader(path, info)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let offset = 0u64
+    let lines = 0u64
+    while offset < info.len {
+        chunk.clear()
+        let remaining = info.len - offset
+        let size = if remaining < 4096 { remaining } else { 4096 }
+        let count = std.sys.Fs.read_at(fd, offset, size, mut chunk)?
+        if count == 0 || count > size { fail std.sys.io(.UnexpectedEof, path) }
+        for byte in chunk.view_of() { if byte == '\n' { lines += 1 } }
+        offset += count
+    }
+    lines
+}
+
+priv fn rotate_backups(config: FileConfig, mut stats: FileStatistics) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 1u64..(config.keep.to_u64() + 1) {
+        let _ = regular_path(backup_path(config.path, i.to_u8()))?
+    }
+    let index = config.keep
+    while index > 1 {
+        let source = backup_path(config.path, index - 1)
+        let target = backup_path(config.path, index)
+        if regular_path(source)? is .Some(_) {
+            let retired = if index == config.keep && regular_path(target)? is .Some(old) {
+                count_file_lines(target, old)?
+            } else { 0u64 }
+            std.sys.Fs.rename(source, target)?
+            stats.retired += retired
+        }
+        index -= 1
+    }
+    let newest = backup_path(config.path, 1)
+    let retired = if config.keep == 1 && regular_path(newest)? is .Some(old) {
+        count_file_lines(newest, old)?
+    } else { 0u64 }
+    std.sys.Fs.rename(config.path, newest)?
+    stats.retired += retired
+    stats.rotations += 1
+}
+
+priv fn file_append(config: FileConfig, line: std.bytes.Bytes, mut stats: FileStatistics)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_append(config)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let active = checked_file(fd, config.path)?
+    let rotate = active.len > 0 && config.max_bytes > 0
+        && (line.len() >= config.max_bytes || active.len >= config.max_bytes - line.len())
+    if !rotate { std.sys.Fs.write_all(fd, line.view_of())?; return }
+    if config.keep == 0 {
+        let retired = count_file_lines(config.path, active)?
+        std.sys.Fs.truncate(fd, 0)?
+        stats.retired += retired
+        stats.rotations += 1
+        std.sys.Fs.write_all(fd, line.view_of())?
+        return
+    }
+    rotate_backups(config, mut stats)?
+    let fresh = open_append(config)?
+    defer std.sys.Fs.close_quiet(move fresh)
+    std.sys.Fs.write_all(fresh, line.view_of())?
+}
+
+priv fn write_file(binding: FileBinding, record: ProjectedRecord) -> bool needs { std.sys.Fs } {
+    let line = std.bytes.Bytes.with_capacity(256)
+    log.push_jsonl(mut line, record.record)
+    binding.stats.with { mut stats =>
+        try {
+            file_append(binding.config, line, mut stats)?
+            stats.written += 1
+            true
+        } catch { std.sys.IoError { kind, .. } => {
+            stats.failed += 1
+            stats.last_error = .Some(kind)
+            false
+        } }
+    }
+}
+
+/// Bind projected JSON Lines files and forward unrelated output names.
+pub layer Files(configs: Vec<FileConfig>): Output, FileStats needs { Output, std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<FileBinding> = bind_files(configs)?
+    defer close_files(move files)
+
+    fn supports(sink: str) -> bool {
+        for i in 0..files.len() { if files[i].config.sink == sink { return true } }
+        Output.supports(sink)
+    }
+
+    fn write(sink: str, record: ProjectedRecord) -> bool {
+        for i in 0..files.len() {
+            if files[i].config.sink == sink { return write_file(files[i], record) }
+        }
+        Output.write(sink, record)
+    }
+
+    fn snapshot() -> Vec<FileStatistics> {
+        let out: Vec<FileStatistics> = Vec.with_capacity(files.len())
+        for i in 0..files.len() { out.push(files[i].stats.with { mut stats => stats.clone() }) }
+        move out
+    }
+}

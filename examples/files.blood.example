@@ -1,0 +1,28 @@
+namespace files_client
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { hemogram.Error, hemogram.UnknownSink, std.sys.IoError } {
+    let .Some(directory) = std.sys.Env.arg(0) else {
+        std.sys.Stdio.eprintln("Pass a directory for app.jsonl and audit.jsonl")
+        return 2
+    }
+    let marker = std.sys.Env.arg(1) ?? "payment captured"
+    let outputs: Vec<hemogram.FileConfig> = [
+        hemogram.FileConfig { sink: "app-file", path: std.path.join(directory, "app.jsonl"), create_parents: true, max_bytes: 4096, keep: 2 },
+        hemogram.FileConfig { sink: "audit-file", path: std.path.join(directory, "audit.jsonl"), create_parents: true, max_bytes: 4096, keep: 2 }
+    ]
+    let plan = hemogram.Plan.new([
+        hemogram.Route { sink: "app-file", keep: ["amount_cents", "currency"] },
+        hemogram.Route { channel: "audit", sink: "audit-file", keep: ["receipt_id"] }
+    ])?
+    let (stats, failed) = provide { hemogram.Streams(false), hemogram.Files(outputs), hemogram.Router(plan) } {
+        let payment = hemogram.logger("shop.payment")
+        payment.info(marker, [.Uint("amount_cents", 925), .Str("currency", "EUR"), .Str("receipt_id", "unused")])
+        payment.on("audit").info(marker, [.Str("receipt_id", "rc_51"), .Uint("amount_cents", 925)])
+        (hemogram.FileStats.snapshot(), hemogram.Stats.failed_writes())
+    }
+    for item in stats {
+        std.sys.Stdio.write_out("${item.sink} written=${item.written} failed=${item.failed} retired=${item.retired}\n")?
+    }
+    if failed == 0 { 0u8 } else { 1u8 }
+}
