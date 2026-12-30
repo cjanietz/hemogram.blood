@@ -1,0 +1,78 @@
+namespace hemogram
+
+/// Shareable host binding for named destinations. Each call sees only its approved view.
+pub shareable service Output {
+    fn supports(sink: str) -> bool
+    fn write(sink: str, record: ProjectedRecord) -> bool
+}
+
+/// An owned event snapshot provided to a synchronous destination by read borrow.
+pub struct ProjectedRecord { pub record: log.OwnedRecord }
+
+pub shareable service Stats {
+    fn failed_writes() -> u64
+}
+
+pub struct UnknownSink { pub name: str }
+
+priv fn bind_outputs(plan: Plan) -> std.sync.Atomic<u64> needs { Output } fails { UnknownSink } {
+    for route in plan.routes {
+        if !Output.supports(route.sink) { fail UnknownSink { name: route.sink.clone() } }
+    }
+    std.sync.Atomic.new<u64>(0)
+}
+
+priv fn property(key: str, fields: [std.log.Field]) -> Option<log.OwnedField> {
+    let first_wins = key == "service" || key == "request_id"
+    let selected: Option<std.log.Field> = .None
+    for field in fields {
+        if field.key() != key { continue }
+        selected = .Some(field)
+        if first_wins { break }
+    }
+    let .Some(field) = selected else { return .None }
+    .Some(log.OwnedField.from_field(field))
+}
+
+priv fn project(route: Route, fields: [std.log.Field]) -> Vec<log.OwnedField> {
+    let out: Vec<log.OwnedField> = [log.OwnedField.str("channel", route.channel)]
+    for key in route.keep {
+        if property(key, fields) is .Some(field) { out.push(move field) }
+    }
+    move out
+}
+
+priv fn deliver_event(plan: Plan, failed: std.sync.Atomic<u64>, level: std.log.Level,
+                      target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field])
+    needs { std.sys.Clock, Output } {
+    let a = address(target)
+    let timestamp: Option<i64> = .None
+    for route in plan.routes {
+        if decide(route, a, level) != .Send { continue }
+        let ts_ns = timestamp ?? std.sys.Clock.wall().ns
+        timestamp = .Some(ts_ns)
+        let record = log.OwnedRecord {
+            kind: .Event, level, target: a.source.to_owned(), ts_ns, ctx, parent_id: .None,
+            msg: msg.clone(), fields: project(route, fields), duration_ns: 0, status: .Unset
+        }
+        if !Output.write(route.sink, ProjectedRecord { record: move record }) {
+            let _ = failed.fetch_add(1, .Relaxed)
+        }
+    }
+}
+
+/// Terminal logging provider. It validates destination names before entering the body.
+pub layer Router(plan: Plan): std.Log, Stats needs { std.sys.Clock, Output } fails { UnknownSink } {
+    let failed: std.sync.Atomic<u64> = bind_outputs(plan)?
+
+    fn failed_writes() -> u64 { failed.load(.Relaxed) }
+    fn enabled(level: std.log.Level, target: str) -> bool { accepts(plan, level, target) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        deliver_event(plan, failed, level, target, ctx, msg, fields)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>,
+                  _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}

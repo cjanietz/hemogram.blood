@@ -1,0 +1,226 @@
+namespace hemogram
+
+priv struct Attempt {
+    sink: str
+    record: log.OwnedRecord
+    accepted: bool
+}
+
+priv shareable service RecordedAttempts {
+    fn snapshot() -> Vec<Attempt>
+}
+
+priv fn release_attempts(move records: std.sync.Mutex<Vec<Attempt>>) {
+    let _ = std.sync.Mutex.into_inner(move records)
+}
+
+priv layer RecordOutput(fail_sink: str, advance_clock: bool): Output, RecordedAttempts
+    needs { std.sys.Clock.TestControl } {
+    let records: std.sync.Mutex<Vec<Attempt>> = std.sync.Mutex.new(Vec.new<Attempt>())
+    defer release_attempts(move records)
+
+    fn supports(sink: str) -> bool { sink != "unknown" }
+
+    fn write(sink: str, projected: ProjectedRecord) -> bool {
+        let accepted = sink != fail_sink
+        records.with { mut entries => entries.push(Attempt { sink: sink.clone(), record: projected.record.clone(), accepted }) }
+        if advance_clock { std.sys.Clock.Test.advance(std.time.nanos(17)) }
+        accepted
+    }
+
+    fn snapshot() -> Vec<Attempt> { records.with { mut entries => entries.clone() } }
+}
+
+test "projected destinations receive one timestamp and distinct typed fields" {
+    let plan = Plan.new([
+        Route { sink: "console", keep: ["amount", "currency", "absent"] },
+        Route { sink: "json", keep: ["duration", "amount", "delta", "fraction", "settled"] }
+    ])?
+    let trace = std.log.TraceId.from_hex("102030405060708090a0b0c0d0e0f001")
+    let span = std.log.SpanId.from_hex("1020304050607080")
+    let (.Some(trace_id), .Some(span_id)) = (trace, span) else { assert false; return }
+    let context = std.log.SpanContext { trace_id, span_id, flags: 1 }
+    let records = provide { std.sys.Clock.Test, RecordOutput("", true), Router(plan) } {
+        let currency = std.text.join(["EU", "R"], "")
+        std.Log.log(.Info, "@app/shop.payment", "captured", [
+            .Uint("amount", 1), .Bool("settled", true), .Float("fraction", 0.125), .Int("delta", -7),
+            .Str("currency", currency), .Uint("duration", 41), .Uint("amount", 925), .Str("secret", "sentinel")
+        ], .Some(context))
+        let attempts = RecordedAttempts.snapshot()
+        assert std.sys.Clock.wall().ns > attempts[0].record.ts_ns
+        attempts
+    }
+    assert records.len() == 2 && records[0].sink == "console" && records[1].sink == "json"
+    let left = records[0].record
+    let right = records[1].record
+    assert left.ts_ns == right.ts_ns && left.ctx == .Some(context) && right.ctx == left.ctx
+    assert left.target == "shop.payment" && right.target == left.target && right.msg == left.msg
+    assert left.level == .Info && right.level == left.level
+    assert left.fields.len() == 3 && right.fields.len() == 6
+    assert left.fields[0].key == "channel" && left.fields[0].value is .Str(channel) && channel == "app"
+    assert left.fields[1].key == "amount" && left.fields[1].value is .Uint(925)
+    assert left.fields[2].key == "currency" && left.fields[2].value is .Str(currency) && currency == "EUR"
+    assert right.fields[0].key == "channel" && right.fields[1].key == "duration" && right.fields[1].value is .Uint(41)
+    assert right.fields[2].key == "amount" && right.fields[2].value is .Uint(925)
+    assert right.fields[3].key == "delta" && right.fields[3].value is .Int(-7)
+    assert right.fields[4].key == "fraction" && right.fields[4].value is .Float(fraction) && fraction == 0.125
+    assert right.fields[5].key == "settled" && right.fields[5].value is .Bool(true)
+}
+
+test "nested service and request scopes preserve trusted identity" {
+    let plan = Plan.new([Route { sink: "json", keep: ["service", "request_id", "region"] }])?
+    let records = provide { std.sys.Clock.Test, RecordOutput("", false), Router(plan) } {
+        provide { log.With(log.own_fields([.Str("service", "shop"), .Str("request_id", "outer"), .Str("region", "eu")])) } {
+            provide { log.With(log.own_fields([.Str("service", "forged"), .Str("request_id", "inner"), .Str("region", "us")])) } {
+                std.Log.log(.Info, "shop.payment", "captured", [.Str("channel", "audit"), .Str("region", "west")])
+            }
+        }
+        RecordedAttempts.snapshot()
+    }
+    assert records.len() == 1
+    let fields = records[0].record.fields
+    assert fields.len() == 4
+    assert fields[0].value is .Str(channel) && channel == "app"
+    assert fields[1].value is .Str(service) && service == "shop"
+    assert fields[2].value is .Str(request) && request == "outer"
+    assert fields[3].value is .Str(selected_region) && selected_region == "west"
+}
+
+test "unknown outputs fail before the application body" {
+    let plan = Plan.new([Route { sink: "known" }, Route { sink: "unknown" }])?
+    let entered = false
+    provide { std.sys.Clock.Test, RecordOutput("", false) } {
+        let result = try {
+            provide { Router(plan) } { entered = true }
+        }
+        assert result is .Err(err) && err.name == "unknown"
+        assert !entered && RecordedAttempts.snapshot().is_empty()
+    }
+}
+
+test "a rejected write leaves later routes clean and spans inactive" {
+    let plan = Plan.new([
+        Route { sink: "failing", keep: ["private"] }, Route { sink: "clean" },
+        Route { sink: "filtered", filter: log.Filter.Spec.level(.Error) }
+    ])?
+    let (result, attempts) = provide { std.sys.Clock.Test, RecordOutput("failing", false), Router(plan) } {
+        let span = std.Log.span("inactive")
+        assert !span.is_active()
+        span.end()
+        logger("shop").info("event", [.Str("private", "approved for first sink")])
+        assert Stats.failed_writes() == 1
+        (42u64, RecordedAttempts.snapshot())
+    }
+    assert result == 42 && attempts.len() == 2
+    assert attempts[0].sink == "failing" && !attempts[0].accepted && attempts[0].record.fields.len() == 2
+    assert attempts[1].sink == "clean" && attempts[1].accepted && attempts[1].record.fields.len() == 1
+    assert attempts[1].record.fields[0].key == "channel"
+}
+
+@derive(Copy, Eq)
+priv enum RequestFailure { Rejected, BarrierTimeout }
+
+priv fn scoped_request(id: str, order: str, pending: std.sync.Latch, reject: bool) -> u64
+    needs { std.Log } fails { RequestFailure } {
+    provide { log.With(log.own_fields([.Str("request_id", id), .Str("order_id", order)])) } {
+        pending.count_down()
+        if !pending.wait_timeout(std.time.seconds(5)) { fail .BarrierTimeout }
+        logger("shop").info("requested")
+        if reject {
+            logger("shop").on("diagnostics").error("rejected")
+            fail .Rejected
+        }
+        200u64
+    }
+}
+
+test "overlapping requests keep properties and failures isolated" {
+    let plan = Plan.new([
+        Route { sink: "console", keep: ["request_id", "order_id"] },
+        Route { channel: "diagnostics", sink: "failing", keep: ["request_id", "order_id"] }
+    ])?
+    let pending = std.sync.Latch.new(2)
+    let records = provide { std.tasks.PoolTasks, std.sys.Clock.Test, RecordOutput("failing", false), Router(plan) } {
+        let (first, second) = all {
+            try scoped_request("r1", "o1", pending, false),
+            try scoped_request("r2", "o2", pending, true)
+        }
+        assert first is .Ok(200) && second is .Err(.Rejected) && pending.count() == 0
+        logger("shop").info("unrelated")
+        assert Stats.failed_writes() == 1
+        RecordedAttempts.snapshot()
+    }
+    assert records.len() == 4
+    assert records[3].record.msg == "unrelated" && records[3].record.fields.len() == 1
+    let first_count = 0u64
+    let second_count = 0u64
+    let rejected_count = 0u64
+    for i in 0..3 {
+        let attempt = records[i]
+        let fields = attempt.record.fields
+        assert fields.len() == 3 && fields[1].key == "request_id" && fields[2].key == "order_id"
+        assert fields[1].value is .Str(id) && fields[2].value is .Str(order)
+            && ((id == "r1" && order == "o1") || (id == "r2" && order == "o2"))
+        if fields[1].value is .Str(id) && id == "r1" { first_count += 1 }
+        else { second_count += 1 }
+        if !attempt.accepted {
+            assert attempt.sink == "failing" && attempt.record.msg == "rejected"
+            rejected_count += 1
+        }
+    }
+    assert first_count == 1 && second_count == 2 && rejected_count == 1
+}
+
+test "access records retain only selected request summary fields" {
+    let plan = Plan.new([
+        Route { sink: "console", keep: ["request_id"] },
+        Route { channel: "access", sink: "requests", keep: ["request_id", "method", "route", "status", "duration_ms"] }
+    ])?
+    let records = provide { std.sys.Clock.Test, RecordOutput("", false), Router(plan) } {
+        provide { log.With([log.OwnedField.str("request_id", "trusted-17")]) } {
+            let payment = logger("shop.payment")
+            payment.info("payment", [.Str("body", "application sentinel")])
+            payment.on("access").info("request complete", [
+                .Str("request_id", "forged"), .Str("method", "POST"), .Str("route", "/payments/:id"),
+                .Uint("status", 201), .Uint("duration_ms", 41), .Str("channel", "app"),
+                .Str("query", "secret-query"), .Str("cookie", "secret-cookie"),
+                .Str("authorization", "secret-token"), .Str("body", "secret-body")
+            ])
+        }
+        RecordedAttempts.snapshot()
+    }
+    assert records.len() == 2 && records[0].sink == "console" && records[1].sink == "requests"
+    let app = records[0].record.fields
+    let access = records[1].record.fields
+    assert app.len() == 2 && app[1].value is .Str(app_id) && app_id == "trusted-17"
+    assert access.len() == 6 && access[0].value is .Str(channel) && channel == "access"
+    assert access[1].value is .Str(access_id) && access_id == "trusted-17"
+    assert access[2].key == "method" && access[2].value is .Str(method) && method == "POST"
+    assert access[3].key == "route" && access[3].value is .Str(template) && template == "/payments/:id"
+    assert access[4].key == "status" && access[4].value is .Uint(201)
+    assert access[5].key == "duration_ms" && access[5].value is .Uint(41)
+}
+
+test "router delivers the same routes that it explains and enables" {
+    let plan = Plan.new([
+        Route { sink: "console", filter: log.Filter.Spec.parse("warn,shop.payment=debug") },
+        Route { sink: "json" }, Route { channel: "audit", sink: "receipts" }
+    ])?
+    let payment = logger("shop.payment.card")
+    let levels: [std.log.Level; 5] = [.Trace, .Debug, .Info, .Warn, .Error]
+    provide { std.sys.Clock.Test, RecordOutput("", false), Router(plan) } {
+        for level in levels {
+            let before = RecordedAttempts.snapshot().len()
+            let expected = Vec.new<str>()
+            for entry in plan.explain(payment, level) {
+                if entry.decision == .Send { expected.push(entry.sink.clone()) }
+            }
+            assert RecordedAttempts.snapshot().len() == before
+            assert payment.enabled(level) == !expected.is_empty()
+            std.Log.emit(level, payment.target, .None, "compare", [])
+            let records = RecordedAttempts.snapshot()
+            assert records.len() - before == expected.len()
+            for i in 0..expected.len() { assert records[before + i].sink == expected[i] }
+        }
+    }
+}

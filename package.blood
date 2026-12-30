@@ -3,5 +3,6 @@ Package {
     version: "0.1.0"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Scheduler]
     deps: [Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }]
 }

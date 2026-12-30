@@ -1,8 +1,15 @@
+hemogram.a rejected write leaves later routes clean and spans inactive
+hemogram.access records retain only selected request summary fields
 hemogram.addresses decode a single header and preserve literal targets
 hemogram.explanations guards and delivery agree without evaluating disabled fields
 hemogram.hemogram package version
 hemogram.logger derivation is immutable and preserves all five levels
 hemogram.logger null provider disables all levels
 hemogram.native and literal targets reach only their selected channel
+hemogram.nested service and request scopes preserve trusted identity
+hemogram.overlapping requests keep properties and failures isolated
+hemogram.projected destinations receive one timestamp and distinct typed fields
 hemogram.route filters honor namespace boundaries precedence and ties
 hemogram.route plans validate defaults pairs and keys
+hemogram.router delivers the same routes that it explains and enables
+hemogram.unknown outputs fail before the application body
