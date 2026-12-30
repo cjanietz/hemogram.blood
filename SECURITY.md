@@ -1,5 +1,5 @@
 # Reporting security issues
 
-Keep credentials, private log payloads, and exploitation details out of public reports. Share a minimal example with synthetic data if you can reach a maintainer privately. Include the compiler version, the affected Hemogram revision, and the behavior you observed.
+Hemogram has no designated private security reporting channel. Keep vulnerability details out of public issues and pull requests.
 
-A dedicated reporting channel is pending the release review.
+If a maintainer arranges a secure channel, include the affected revision, Blood version, impact, and a minimal reproduction using synthetic data. Omit credentials, private records, and local database files.
