@@ -34,6 +34,8 @@ sh tests/verify.sh --asan
 sh tests/verify.sh --ubsan
 ```
 
+The [logging boundary guide](logging-boundaries.md) records the verified compiler behavior and the separate compatibility probes.
+
 ## Checkout-local planning exclusions
 
 Run this from any directory in the checkout before staging files. Repeat it in each clone that contains local plans.

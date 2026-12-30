@@ -34,3 +34,7 @@ sh tests/toolchain.sh check
 )
 
 sh tests/consumer.sh "$@"
+sh tests/boundaries/run.sh "$@"
+if [ "$#" -eq 0 ]; then
+    sh tests/boundaries/compat.sh
+fi

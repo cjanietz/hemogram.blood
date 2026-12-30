@@ -1,0 +1,35 @@
+namespace payment
+
+fn record_payment() needs { std.Log } {
+    let payment = hemogram.logger("shop").child("payment")
+    payment.info("Payment captured", [
+        .Uint("amount_cents", 925), .Str("currency", "EUR"), .Uint("duration_ms", 41)
+    ])
+    payment.on("audit").info("Receipt issued", [.Str("receipt_id", "rc_51")])
+}
+
+test "standalone payment client imports only Hemogram" {
+    let plan = hemogram.Plan.new([
+        hemogram.Route { sink: "console", keep: ["amount_cents", "currency"] },
+        hemogram.Route { sink: "json", keep: ["amount_cents", "currency", "duration_ms"] },
+        hemogram.Route { channel: "audit", sink: "json", keep: ["receipt_id"] }
+    ])?
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, hemogram.Streams(false), hemogram.Router(plan) } {
+        record_payment()
+        let console = std.sys.Stdio.Capture.stderr_text()?
+        let json = std.sys.Stdio.Capture.stdout_text()?
+        assert console.lines().len() == 1 && console.contains("Payment captured")
+        assert console.contains("amount_cents=925") && console.contains("currency=EUR")
+        assert !console.contains("duration_ms") && !console.contains("Receipt issued")
+        let lines = json.lines()
+        assert lines.len() == 2
+        let event = std.json.Cursor.new(lines[0])
+        assert event.field("target")?.as_str()? == "shop.payment"
+        assert event.field("fields")?.field("duration_ms")?.as_u64()? == 41
+        let receipt = std.json.Cursor.new(lines[1]).field("fields")?
+        assert receipt.field("channel")?.as_str()? == "audit"
+        assert receipt.field("receipt_id")?.as_str()? == "rc_51"
+        assert receipt.get_field("amount_cents")? is .None
+        assert hemogram.Stats.failed_writes() == 0
+    }
+}

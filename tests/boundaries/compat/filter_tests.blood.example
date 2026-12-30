@@ -1,0 +1,7 @@
+namespace hemogram
+
+test "portable filter control" {
+    let rule = log.Filter.Spec.parse("warn,shop.payment=debug")
+    assert rule.matches(.Debug, "shop.payment.card")
+    assert !rule.matches(.Debug, "shop.payments")
+}

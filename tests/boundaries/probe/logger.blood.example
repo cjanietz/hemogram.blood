@@ -1,0 +1,66 @@
+namespace hemogram
+
+// Keep the channel in the target until routing. std.Log.enabled receives no fields.
+pub struct Logger { priv target: str }
+
+@derive(Copy)
+priv struct Address { channel: view str, source: view str }
+
+priv fn address(target: str) -> Address {
+    if target.starts_with("@") {
+        if (try target.find("/")) is .Ok(i) {
+            return Address { channel: target[1..i], source: target[i + 1..target.len()] }
+        }
+        return Address { channel: "", source: target }
+    }
+    Address { channel: "app", source: target }
+}
+
+/// A reusable source on the default application channel.
+pub fn logger(source: str) -> Logger {
+    if source.starts_with("@") { return Logger { target: "@app/$source" } }
+    Logger { target: source.clone() }
+}
+
+/// Derive a child without changing its parent.
+pub fn Logger.child(l: Logger, segment: str) -> Logger {
+    Logger { target: "${l.target}.$segment" }
+}
+
+/// Select one named channel. Unknown channels have no matching routes.
+pub fn Logger.on(l: Logger, channel: str) -> Logger {
+    let source = address(l.target).source
+    if channel.contains("/") { return Logger { target: "@/$source" } }
+    Logger { target: "@$channel/$source" }
+}
+
+/// Guard expensive computations before constructing properties.
+pub fn Logger.enabled(l: Logger, level: std.log.Level) -> bool needs { std.Log } {
+    std.Log.enabled(level, l.target)
+}
+
+priv const EMPTY: [std.log.Field; 0] = []
+
+pub fn Logger.trace(l: Logger, msg: str, fields: [std.log.Field] = EMPTY) needs { std.Log } {
+    std.Log.log(.Trace, l.target, msg, fields)
+}
+
+pub fn Logger.debug(l: Logger, msg: str, fields: [std.log.Field] = EMPTY) needs { std.Log } {
+    std.Log.log(.Debug, l.target, msg, fields)
+}
+
+pub fn Logger.info(l: Logger, msg: str, fields: [std.log.Field] = EMPTY) needs { std.Log } {
+    std.Log.log(.Info, l.target, msg, fields)
+}
+
+pub fn Logger.warn(l: Logger, msg: str, fields: [std.log.Field] = EMPTY) needs { std.Log } {
+    std.Log.log(.Warn, l.target, msg, fields)
+}
+
+pub fn Logger.error(l: Logger, msg: str, fields: [std.log.Field] = EMPTY) needs { std.Log } {
+    std.Log.log(.Error, l.target, msg, fields)
+}
+
+pub fn Logger.span(l: Logger, name: str, fields: [std.log.Field] = EMPTY) -> std.log.Span needs { std.Log } {
+    std.Log.span_at(.Info, l.target, .None, name, fields)
+}

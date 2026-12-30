@@ -1,0 +1,5 @@
+namespace hemogram
+
+fn tracker() -> log.SpanTracker {
+    log.SpanTracker.new()
+}

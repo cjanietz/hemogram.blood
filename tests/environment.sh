@@ -12,7 +12,7 @@ if ! grep -Eq '^[[:space:]]*version:[[:space:]]*"0\.1\.0"[[:space:]]*$' package.
     echo 'Expected Hemogram package version 0.1.0.' >&2
     exit 1
 fi
-log_hash=1c0b98a9c6a78c442d0e8a153a84176d2f0174716b1ffa7a802e1f687e7e05f6
+log_hash=${log_hash:-1c0b98a9c6a78c442d0e8a153a84176d2f0174716b1ffa7a802e1f687e7e05f6}
 official_mirror=a948e0a4bcb56f2d5d34c30dcbf9486f04fd9b066d1fc6bfe72ab50f6a1551a6.git
 if [ ! -d "$input_cache/$log_hash" ] || [ ! -d "$input_cache/git/$official_mirror" ]; then
     echo 'Missing the prepared log package. See guides/development.md.' >&2

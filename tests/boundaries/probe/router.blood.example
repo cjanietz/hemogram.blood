@@ -1,0 +1,108 @@
+namespace hemogram
+
+/// A host sees only the properties approved for this destination.
+pub shareable service Output {
+    fn supports(sink: str) -> bool
+    fn write(sink: str, record: ProjectedRecord) -> bool
+}
+
+@derive(Copy)
+pub struct SpanMetadata {
+    pub parent_is_remote: bool
+    pub start_wall_ns: i64
+    pub start_monotonic_ns: u64
+}
+
+pub struct ProjectedRecord {
+    pub record: log.OwnedRecord
+    pub span: Option<SpanMetadata>
+}
+
+pub shareable service Stats { fn failed_writes() -> u64 }
+
+pub struct UnknownSink { pub name: str }
+
+priv fn start(plan: Plan) -> std.sync.Mutex<log.SpanTracker> needs { Output } fails { UnknownSink } {
+    for route in plan.routes {
+        if !Output.supports(route.sink) { fail UnknownSink { name: route.sink.clone() } }
+    }
+    std.sync.Mutex.new(log.SpanTracker.new())
+}
+
+priv fn stop(move spans: std.sync.Mutex<log.SpanTracker>) {
+    let _ = std.sync.Mutex.into_inner(move spans)
+}
+
+priv fn deliver(
+    plan: Plan, failed: std.sync.Atomic<u64>, kind: log.Record.Kind, level: std.log.Level,
+    target: str, msg: str, fields: [std.log.Field], ts_ns: i64, ctx: Option<std.log.SpanContext>,
+    parent_id: Option<std.log.SpanId> = .None, duration_ns: u64 = 0, status: std.log.SpanStatus = .Unset,
+    inherited: [log.OwnedField] = [], span: Option<SpanMetadata> = .None
+) needs { Output } {
+    let a = address(target)
+    for route in plan.routes {
+        if decide(route, a, level) != .Send { continue }
+        let record = log.OwnedRecord {
+            kind, level, target: a.source.to_owned(), ts_ns, ctx, parent_id,
+            msg: msg.clone(), fields: project(route, fields, inherited), duration_ns, status
+        }
+        if !Output.write(route.sink, ProjectedRecord { record: move record, span }) {
+            let _ = failed.fetch_add(1, .Relaxed)
+        }
+    }
+}
+
+priv fn new_ids() -> log.SpanTracker.IdGenerator needs { std.sys.Clock } {
+    log.SpanTracker.IdGenerator.seeded(std.sys.Clock.wall().ns.to_u64(), std.sys.Clock.now())
+}
+
+/// The terminal std.Log provider. Each eligible route gets a separately projected record.
+pub layer Router(plan: Plan): std.Log, Stats needs { std.sys.Clock, Output } fails { UnknownSink } {
+    let spans: std.sync.Mutex<log.SpanTracker> = start(plan)?
+    defer stop(move spans)
+    let ids: log.SpanTracker.IdGenerator = new_ids()
+    let failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn failed_writes() -> u64 { failed.load(.Relaxed) }
+
+    fn enabled(level: std.log.Level, target: str) -> bool { accepts(plan, level, target) }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let current: Option<std.log.SpanContext> = match ctx {
+            .Some(c) => .Some(c),
+            .None => spans.with { mut tracker => tracker.current() }
+        }
+        deliver(plan, failed, .Event, level, target, msg, fields, std.sys.Clock.wall().ns, current)
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
+                  name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        if !accepts(plan, level, target) { return .None }
+        let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall().ns
+        let started: Option<log.SpanTracker.Meta> = spans.with { mut tracker =>
+            let .Ready(resolved) = tracker.preflight(true, parent) else { return .None }
+            let (meta, _) = ids.resolve(resolved, .None, now)
+            let identity = span_identity(plan, target, level, fields)
+            if !tracker.begin_emitted(meta, level, target, name, false, wall, move identity) { return .None }
+            .Some(meta)
+        }
+        let .Some(meta) = started else { return .None }
+        deliver(plan, failed, .SpanBegin, level, target, name, fields, wall, .Some(meta.ctx), meta.parent_id)
+        .Some(meta.to_open())
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let meta = log.SpanTracker.Meta.from_open(move open)
+        let (active, _) = spans.with { mut tracker => tracker.leave_emitted(meta.ctx) }
+        if active is .Some(span) {
+            let duration = std.u64.saturating_sub(std.sys.Clock.now(), span.start_ns)
+            let metadata = SpanMetadata {
+                parent_is_remote: span.parent_is_remote, start_wall_ns: span.start_wall_ns,
+                start_monotonic_ns: span.start_ns
+            }
+            deliver(plan, failed, .SpanEnd, span.level, span.target, span.name, fields, std.sys.Clock.wall().ns,
+                    .Some(span.ctx), span.parent_id, duration, status, span.fields, .Some(metadata))
+        }
+    }
+}

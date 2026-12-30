@@ -1,0 +1,48 @@
+namespace hemogram
+
+@derive(Copy, Eq)
+pub enum Color { Auto, Always, Never }
+
+/// Resolve once at startup, using the terminal attached to stderr.
+pub fn use_color(color: Color) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    match color {
+        .Always => true,
+        .Never => false,
+        .Auto => std.sys.Stdio.is_tty(2) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+                 && (std.sys.Env.var("TERM") ?? "") != "dumb"
+    }
+}
+
+priv fn write_line(sink: str, record: log.OwnedRecord, color: bool) -> bool needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.with_capacity(256)
+    try {
+        match sink {
+            "console" => {
+                log.push_text(mut line, record, color)
+                std.sys.Stdio.write_err_bytes_no_sigpipe(line.view_of())?
+            },
+            "json" => {
+                log.push_jsonl(mut line, record)
+                std.sys.Stdio.write_out_no_sigpipe(line.view_of())?
+            },
+            _ => return false
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn release_writer(move lock: std.sync.Mutex<()>) {
+    let _ = std.sync.Mutex.into_inner(move lock)
+}
+
+/// For a host that dedicates stdout to JSON Lines and stderr to human output.
+pub layer Streams(color: bool): Output needs { std.sys.Stdio } {
+    let lock: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    defer release_writer(move lock)
+
+    fn supports(sink: str) -> bool { sink == "console" || sink == "json" }
+
+    fn write(sink: str, record: ProjectedRecord) -> bool {
+        lock.with { mut _guard => write_line(sink, record.record, color) }
+    }
+}

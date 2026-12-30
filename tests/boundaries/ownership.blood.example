@@ -1,0 +1,75 @@
+namespace ownership
+
+fn field_view(fallback: str) -> view str from { fallback } {
+    let local = "local key".clone()
+    let field: std.log.Field = .Str(local, "value")
+    assert field.key() == "local key"
+    fallback // field-view
+}
+
+fn retain_record(record: log.OwnedRecord) -> log.OwnedRecord {
+    record.clone() // retain-borrow
+}
+
+fn ensure_owns_record() -> log.OwnedRecord {
+    let local = "stable".clone()
+    let input = log.OwnedRecord {
+        kind: .Event, level: .Info, target: "probe", ts_ns: 82, ctx: .None,
+        parent_id: .None, msg: "sample", fields: [log.OwnedField.str("approved", local)],
+        duration_ns: 0, status: .Unset
+    }
+    retain_record(input)
+}
+
+fn wired_output() needs { std.sys.Clock, std.sys.Stdio } fails { hemogram.Error, hemogram.UnknownSink } {
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "console" }])?
+    provide { hemogram.Streams(false), hemogram.Router(plan) } { std.Log.info("wired") } // missing-output
+}
+
+fn close_span() needs { std.Log } {
+    let span = std.Log.span("closed")
+    span.end() // abandoned-span
+}
+
+fn child_context(parent: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { std.Log } {
+    let child = std.Log.span_at(.Info, "probe", parent, "child")
+    let context = child.context()
+    child.end()
+    context
+}
+
+fn fork_context() needs { std.Log, std.tasks.Tasks } {
+    let span = std.Log.span("parent")
+    let parent = span.context()
+    scope {
+        let task = fork { child_context(parent) } // pinned-handle
+        let captured = task.join_ok()
+        assert captured is .Some(child) && parent is .Some(root)
+            && child.trace_id == root.trace_id && child.span_id != root.span_id
+    }
+    span.end()
+}
+
+test "approved record owns its fields after the caller returns" {
+    let record = ensure_owns_record()
+    assert record.ts_ns == 82 && record.fields.len() == 1
+    assert record.fields[0].value is .Str(value) && value == "stable"
+    assert field_view("fallback") == "fallback"
+}
+
+test "wired output and copied span context survive a real fork" {
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "json" }])?
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        wired_output()?
+        provide { hemogram.Streams(false), hemogram.Router(plan) } {
+            close_span()
+            fork_context()
+        }
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 6
+        let parent = std.json.Cursor.new(lines[2])
+        let child = std.json.Cursor.new(lines[3])
+        assert child.field("parent_id")?.as_str()? == parent.field("span_id")?.as_str()?
+        assert child.field("trace_id")?.as_str()? == parent.field("trace_id")?.as_str()?
+    }
+}

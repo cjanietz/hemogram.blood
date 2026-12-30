@@ -1,0 +1,78 @@
+namespace direct_log
+
+test "public log filter and scoped context share the locked dependency" {
+    let filter = log.Filter.Spec.parse("warn,shop.payment=trace,shop.payment=debug,shop.payment.card=error")
+    assert filter.matches(.Debug, "shop.payment/delivery")
+    assert !filter.matches(.Trace, "shop.payment/delivery")
+    assert !filter.matches(.Debug, "shop.payments")
+    assert !filter.matches(.Warn, "shop.payment.card")
+    let plan = hemogram.Plan.new([
+        hemogram.Route { sink: "json", filter, keep: ["request_id", "region"] }
+    ])?
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, hemogram.Streams(false), hemogram.Router(plan) } {
+        provide { log.With(log.own_fields([.Str("request_id", "r1"), .Str("region", "eu")])) } {
+            provide { log.With(log.own_fields([.Str("request_id", "r2"), .Str("region", "us")])) } {
+                std.Log.log(.Debug, "shop.payment/delivery", "delivery", [.Str("channel", "audit")])
+            }
+        }
+        let line = std.sys.Stdio.Capture.stdout_text()?
+        assert line.lines().len() == 1
+        let fields = std.json.Cursor.new(line).field("fields")?
+        assert fields.field("request_id")?.as_str()? == "r1"
+        assert fields.field("region")?.as_str()? == "us"
+        assert fields.field("channel")?.as_str()? == "app"
+    }
+}
+
+shareable service Approved {
+    fn snapshot() -> Vec<hemogram.ProjectedRecord>
+}
+
+fn release_records(move records: std.sync.Mutex<Vec<hemogram.ProjectedRecord>>) {
+    let _ = std.sync.Mutex.into_inner(move records)
+}
+
+layer RecordApproved: hemogram.Output, Approved {
+    let records: std.sync.Mutex<Vec<hemogram.ProjectedRecord>> = std.sync.Mutex.new(Vec.new<hemogram.ProjectedRecord>())
+    defer release_records(move records)
+
+    fn supports(sink: str) -> bool { sink == "capture" }
+    fn write(_sink: str, projected: hemogram.ProjectedRecord) -> bool {
+        records.with { mut entries => entries.push(projected.clone()) }
+        true
+    }
+    fn snapshot() -> Vec<hemogram.ProjectedRecord> { records.with { mut entries => entries.clone() } }
+}
+
+test "approved output carries the original completed span metadata" {
+    let trace = std.log.TraceId.from_hex("102030405060708090a0b0c0d0e0f001")
+    let span_id = std.log.SpanId.from_hex("1020304050607080")
+    let (.Some(trace_id), .Some(parent_id)) = (trace, span_id) else { assert false; return }
+    let remote = std.log.SpanContext { trace_id, span_id: parent_id, flags: 1, is_remote: true }
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "capture", keep: ["request_id"] }])?
+    let raw = log.Ring.Buffer.new(8)
+    defer raw.close()
+    let stored = provide { std.sys.Clock.Test, RecordApproved, hemogram.Router(plan), log.Ring(raw) } {
+        let span = std.Log.span_at(.Info, "shop.payment", .Some(remote), "checkout", [.Str("request_id", "r1")])
+        std.sys.Clock.Test.advance(std.time.nanos(17))
+        std.Log.log(.Info, "shop.payment", "captured", [.Str("request_id", "r1"), .Str("hidden", "unique sentinel")])
+        span.end_with(.Ok, [])
+        Approved.snapshot()
+    }
+    let upstream = raw.snapshot()
+    assert upstream.len() == 3 && stored.len() == 3
+    assert upstream[1].fields[1].value is .Str(value) && value == "unique sentinel"
+    for item in stored {
+        assert item.record.fields.len() == 2
+        assert item.record.fields[0].key == "channel" && item.record.fields[1].key == "request_id"
+    }
+    let begin = stored[0].record
+    let event = stored[1].record
+    let end = stored[2].record
+    assert begin.kind == .SpanBegin && event.kind == .Event && end.kind == .SpanEnd
+    assert begin.ctx == event.ctx && event.ctx == end.ctx && end.parent_id == .Some(remote.span_id)
+    assert end.ctx is .Some(context) && context.trace_id == remote.trace_id && context.flags == remote.flags
+    assert event.ts_ns > begin.ts_ns && end.ts_ns >= event.ts_ns
+    assert stored[2].span is .Some(span) && span.parent_is_remote && span.start_wall_ns == begin.ts_ns
+    assert end.duration_ns == 17 && end.status == .Ok
+}
