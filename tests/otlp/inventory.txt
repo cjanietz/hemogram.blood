@@ -1,0 +1,8 @@
+hemogram_otlp.permanent error partial success and unparseable acknowledgements stop immediately
+hemogram_otlp.projected event joins a single completed remote parent span
+hemogram_otlp.retry guidance is clamped and each transmission counted
+hemogram_otlp.shutdown bounds request timeouts and prevents a retry past the deadline
+hemogram_otlp.shutdown joins a lost acknowledgement and drops pending work without exporter recursion
+hemogram_otlp.signal configuration validates without opening a client
+hemogram_otlp.signal environment overrides keep endpoints headers and timeouts separate
+hemogram_otlp.timeout and lost acknowledgement remain visible across retries

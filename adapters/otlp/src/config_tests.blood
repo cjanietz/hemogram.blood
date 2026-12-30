@@ -1,0 +1,30 @@
+namespace hemogram_otlp
+
+test "signal configuration validates without opening a client" {
+    let resource = otel.Resource.with_service_name("checkout")
+    let defaults = otel.http.Config {}
+    let json = otel.http.Config { protocol: .Json }
+    assert (try Config.new(resource, json, defaults)) is .Err(.Protocol)
+    assert (try Config.new(resource, defaults, json)) is .Err(.Protocol)
+    let invalid = otel.http.Config { endpoint: .Exact("http://user:secret@localhost") }
+    assert (try Config.new(resource, invalid, defaults)) is .Err(.InvalidLogs)
+    let zero = otel.http.Config { timeout: std.time.nanos(0) }
+    assert (try Config.new(resource, defaults, zero)) is .Err(.InvalidTraces)
+}
+
+test "signal environment overrides keep endpoints headers and timeouts separate" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:4318/custom-logs")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_HEADERS", "x-generic=generic")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-trace=trace-only")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_TIMEOUT", "300")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", "40")
+        let config = Config.from_env(otel.Resource.empty())?
+        assert config.logs.url(.Logs) == "http://127.0.0.1:4318/custom-logs"
+        assert config.traces.url(.Traces) == "http://127.0.0.1:4318/v1/traces"
+        assert config.logs.headers.len() == 1 && config.logs.headers[0].name == "x-generic"
+        assert config.traces.headers.len() == 1 && config.traces.headers[0].name == "x-trace"
+        assert config.logs.timeout.ns == 40_000_000 && config.traces.timeout.ns == 300_000_000
+    }
+}

@@ -1,0 +1,55 @@
+namespace hemogram_otlp
+
+pub fn main() -> u8 fails { ConfigError, hemogram.Error, hemogram.UnknownSink, hemogram_async.ConfigError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let config = Config.from_env(otel.Resource.with_service_name("shop"))?
+        let queue = hemogram_async.Queue.new(hemogram_async.Config {
+            max_records: 8, max_bytes: 8192, batch_records: 4, batch_bytes: 4096,
+            flush_interval_ns: 20_000_000, shutdown_budget_ns: 2_000_000_000
+        })?
+        defer queue.close()
+        let plan = hemogram.Plan.new([
+            hemogram.Route { sink: "console", keep: ["request_id"] },
+            hemogram.Route { sink: "otel", keep: ["request_id", "amount", "nonfinite"] }
+        ])?
+        let .Some(trace_id) = std.log.TraceId.from_hex("102030405060708090a0b0c0d0e0f001") else { return 2u8 }
+        let .Some(parent_id) = std.log.SpanId.from_hex("1020304050607080") else { return 2u8 }
+        let remote = std.log.SpanContext { trace_id, span_id: parent_id, flags: 1, is_remote: true }
+        let available = (std.sys.Env.arg(0) ?? "") == "live"
+        provide {
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            Collector(config), hemogram.Streams(hemogram.use_color(.Never)), hemogram_async.Queued("otel", queue),
+            CompletedOnly("otel"), hemogram.Router(plan)
+        } {
+            scope {
+                let worker = fork { queue.run("otel") }
+                let span = std.Log.span_at(.Info, "shop.payment", .Some(remote), "checkout", [.Str("request_id", "r1")])
+                std.Log.log(.Warn, "shop.payment", "captured", [
+                    .Str("request_id", "r1"), .Uint("amount", std.u64.MAX), .Float("nonfinite", std.f64.INFINITY),
+                    .Str("private", "payment-secret")
+                ])
+                span.end_with(.Ok, [])
+                let deadline = std.sys.Clock.now() + 2_000_000_000
+                let before = if available { queue.flush(deadline).complete } else { true }
+                queue.stop(deadline)
+                let joined = worker.join_ok()
+                let counts = queue.stats()
+                let exported = ExportStats.snapshot()
+                if !before || !joined || counts.admitted != 2 || counts.outcomes.total() != 2
+                    || counts.queued_bytes != 0 || counts.in_flight_bytes != 0 || http.ClientFetchCtrl.open_body_count() != 0 {
+                    return 3u8
+                }
+                if available {
+                    if counts.outcomes.delivered != 2 || exported.logs.attempts != 1 || exported.traces.attempts != 1 {
+                        return 4u8
+                    }
+                } else {
+                    if counts.outcomes.failed != 2 || exported.logs.attempts < 1 || exported.traces.attempts < 1 {
+                        return 5u8
+                    }
+                }
+            }
+        }
+        0u8
+    }
+}

@@ -1,0 +1,63 @@
+namespace hemogram_otlp
+
+priv fn uint_attribute(value: u64) -> otel.AttrValue {
+    if value <= std.i64.MAX.to_u64() { .Int(value.to_i64()) } else { .Str("$value") }
+}
+
+priv fn unix_ns(value: i64) -> u64 {
+    if value < 0 { 0u64 } else { value.to_u64() }
+}
+
+priv fn attributes(projected: hemogram.ProjectedRecord) -> Vec<otel.Attribute> {
+    let record = projected.record
+    let out = Vec.new<otel.Attribute>()
+    for field in record.fields {
+        if field.key == "log.target" || field.key == "log.level" || field.key == "log.duration_ns" { continue }
+        let value: otel.AttrValue = match field.value {
+            .Str(text) => .Str(text.clone()), .Int(n) => .Int(n), .Uint(n) => uint_attribute(n),
+            .Float(n) => .Float(n), .Bool(flag) => .Bool(flag)
+        }
+        out.push(otel.Attribute { key: field.key.clone(), value: move value })
+    }
+    if !record.target.is_empty() { out.push(otel.Attribute.str("log.target", record.target)) }
+    out.push(otel.Attribute.str("log.level", record.level.as_str()))
+    if record.kind == .SpanEnd {
+        out.push(otel.Attribute { key: "log.duration_ns", value: uint_attribute(record.duration_ns) })
+    }
+    move out
+}
+
+priv fn log_record(projected: hemogram.ProjectedRecord) -> otel.LogRecord {
+    let record = projected.record
+    let (trace_id, span_id, flags): (Option<std.log.TraceId>, Option<std.log.SpanId>, u8) =
+        if record.ctx is .Some(context) { (.Some(context.trace_id), .Some(context.span_id), context.flags) }
+        else { (.None, .None, 0u8) }
+    otel.LogRecord {
+        time_unix_nano: unix_ns(record.ts_ns), severity_number: otel.SeverityNumber.from_level(record.level),
+        severity_text: record.level.as_str().clone(), body: .Some(.Str(record.msg.clone())), trace_id, span_id,
+        flags, attributes: attributes(projected)
+    }
+}
+
+priv fn span_record(config: Config, projected: hemogram.ProjectedRecord) -> Option<otel.SpanData> {
+    let record = projected.record
+    if projected.span is .Some(span) && record.ctx is .Some(context) {
+        let status: otel.SpanStatus = match record.status { .Ok => .Ok, .Error => .Error(""), .Unset => .Unset }
+        return .Some(otel.SpanData {
+            context: otel.TraceContext { span: context }, parent_span_id: record.parent_id,
+            parent_is_remote: span.parent_is_remote, name: record.msg.clone(), status,
+            start_time_unix_nano: unix_ns(span.start_wall_ns), end_time_unix_nano: unix_ns(record.ts_ns),
+            attributes: attributes(projected), scope: config.scope.clone()
+        })
+    }
+    .None
+}
+
+/// Pass events and completed spans to the named collector queue.
+pub layer CompletedOnly(sink_name: str): hemogram.Output needs { hemogram.Output } {
+    fn supports(sink: str) -> bool { hemogram.Output.supports(sink) }
+    fn write(sink: str, record: hemogram.ProjectedRecord) -> bool {
+        if sink == sink_name && record.record.kind == .SpanBegin { return true }
+        hemogram.Output.write(sink, record)
+    }
+}

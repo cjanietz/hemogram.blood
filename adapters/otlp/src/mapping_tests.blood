@@ -1,0 +1,56 @@
+namespace hemogram_otlp
+
+priv shareable service Mapped {
+    fn logs() -> Vec<otel.LogRecord>
+    fn spans() -> Vec<otel.SpanData>
+}
+
+priv struct WireRecords { logs: Vec<otel.LogRecord> = [], spans: Vec<otel.SpanData> = [] }
+
+priv fn close_wire_records(move records: std.sync.Mutex<WireRecords>) {
+    let _ = std.sync.Mutex.into_inner(move records)
+}
+
+priv layer MapRecords(config: Config): hemogram.Output, Mapped {
+    let records: std.sync.Mutex<WireRecords> = std.sync.Mutex.new(WireRecords {})
+    defer close_wire_records(move records)
+
+    fn supports(_sink: str) -> bool { true }
+    fn write(_sink: str, record: hemogram.ProjectedRecord) -> bool {
+        records.with { mut received =>
+            if record.record.kind == .Event { received.logs.push(log_record(record)) }
+            else {
+                assert record.record.kind == .SpanEnd
+                if span_record(config, record) is .Some(span) { received.spans.push(move span) }
+            }
+        }
+        true
+    }
+    fn logs() -> Vec<otel.LogRecord> { records.with { mut r => r.logs.clone() } }
+    fn spans() -> Vec<otel.SpanData> { records.with { mut r => r.spans.clone() } }
+}
+
+test "projected event joins a single completed remote parent span" {
+    let config = Config.new(otel.Resource.with_service_name("shop"), otel.http.Config {}, otel.http.Config {})?
+    let trace = std.log.TraceId.from_hex("102030405060708090a0b0c0d0e0f001")
+    let parent = std.log.SpanId.from_hex("1020304050607080")
+    let (.Some(trace_id), .Some(parent_id)) = (trace, parent) else { assert false; return }
+    let remote = std.log.SpanContext { trace_id, span_id: parent_id, flags: 1, is_remote: true }
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "otel", keep: ["request_id", "amount", "nonfinite"] }])?
+    let (logs, spans) = provide { std.sys.Clock.Test, MapRecords(config), CompletedOnly("otel"), hemogram.Router(plan) } {
+        let span = std.Log.span_at(.Info, "shop.payment", .Some(remote), "checkout", [.Str("request_id", "r1")])
+        std.Log.log(.Warn, "shop.payment", "captured", [
+            .Str("request_id", "r1"), .Uint("amount", std.u64.MAX), .Float("nonfinite", std.f64.INFINITY), .Str("private", "omit")
+        ])
+        std.sys.Clock.Test.advance(std.time.nanos(17))
+        span.end_with(.Ok, [])
+        (Mapped.logs(), Mapped.spans())
+    }
+    assert logs.len() == 1 && spans.len() == 1
+    assert logs[0].trace_id == .Some(trace_id) && logs[0].span_id == .Some(spans[0].context.span.span_id)
+    assert spans[0].parent_span_id == .Some(parent_id) && spans[0].parent_is_remote
+    assert spans[0].status is .Ok && logs[0].severity_number is .Warn && logs[0].flags == 1
+    assert logs[0].attributes.len() == 6 && spans[0].attributes.len() == 5
+    assert logs[0].attributes[2].value is .Str(amount) && amount == "18446744073709551615"
+    assert logs[0].attributes[3].value is .Float(value) && value == std.f64.INFINITY
+}

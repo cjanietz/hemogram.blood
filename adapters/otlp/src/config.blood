@@ -1,0 +1,30 @@
+namespace hemogram_otlp
+
+@derive(Copy, Eq)
+pub enum ConfigError { InvalidLogs, InvalidTraces, Protocol }
+
+pub struct Config {
+    priv logs: otel.http.Config
+    priv traces: otel.http.Config
+    priv resource: otel.Resource
+    priv scope: otel.Scope
+}
+
+pub fn Config.new(resource: otel.Resource, logs: otel.http.Config, traces: otel.http.Config) -> Config fails { ConfigError } {
+    if logs.protocol != .Protobuf || traces.protocol != .Protobuf { fail .Protocol }
+    if logs.max_response_bytes == 0 { fail .InvalidLogs }
+    if traces.max_response_bytes == 0 { fail .InvalidTraces }
+    try { logs.validate()? } catch { _ => fail ConfigError.InvalidLogs }
+    try { traces.validate()? } catch { _ => fail ConfigError.InvalidTraces }
+    Config { logs: logs.clone(), traces: traces.clone(), resource: resource.clone(), scope: otel.Scope.new("hemogram") }
+}
+
+pub fn Config.from_env(resource: otel.Resource) -> Config needs { std.sys.Env } fails { ConfigError } {
+    let logs = try { otel.http.Config.from_env(.Logs)? } catch {
+        otel.http.Error.UnsupportedProtocol => fail ConfigError.Protocol, _ => fail ConfigError.InvalidLogs
+    }
+    let traces = try { otel.http.Config.from_env(.Traces)? } catch {
+        otel.http.Error.UnsupportedProtocol => fail ConfigError.Protocol, _ => fail ConfigError.InvalidTraces
+    }
+    Config.new(resource, logs, traces)?
+}

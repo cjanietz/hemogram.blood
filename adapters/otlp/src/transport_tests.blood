@@ -1,0 +1,208 @@
+namespace hemogram_otlp
+
+priv fn transport_queue() -> hemogram_async.Queue fails { hemogram_async.ConfigError } {
+    hemogram_async.Queue.new(hemogram_async.Config {
+        max_records: 8, max_bytes: 4096, batch_records: 4, batch_bytes: 4096,
+        flush_interval_ns: 1_000_000, shutdown_budget_ns: 8_000_000_000
+    })?
+}
+
+priv fn transport_config(retries: u32) -> Config fails { ConfigError } {
+    let logs = otel.http.Config {
+        endpoint: .Exact("http://127.0.0.1:4318/logs"),
+        initial_backoff: std.time.millis(15), max_backoff: std.time.millis(30),
+        max_retries: retries, max_response_bytes: 32
+    }
+    Config.new(otel.Resource.with_service_name("shop"), logs, otel.http.Config {})?
+}
+
+priv service Captured { fn records() -> Vec<hemogram.ProjectedRecord> }
+
+priv fn close_capture(move events: std.sync.Mutex<Vec<hemogram.ProjectedRecord>>) {
+    let _ = events.into_inner()
+}
+
+priv layer Capture: hemogram.Output, Captured {
+    let events: std.sync.Mutex<Vec<hemogram.ProjectedRecord>> = std.sync.Mutex.new(Vec.new<hemogram.ProjectedRecord>())
+    defer close_capture(move events)
+
+    fn supports(sink: str) -> bool { sink == "otlp" }
+    fn write(_sink: str, record: hemogram.ProjectedRecord) -> bool {
+        events.with { mut records => records.push(record.clone()) }
+        true
+    }
+    fn records() -> Vec<hemogram.ProjectedRecord> { events.with { mut records => records.clone() } }
+}
+
+priv fn batch() -> Vec<hemogram.ProjectedRecord> needs { std.Log, Captured } {
+    std.Log.log(.Info, "shop", "first", [])
+    std.Log.log(.Warn, "shop", "second", [])
+    Captured.records()
+}
+
+priv layer ScriptReplies(replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(request: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let index = http.ClientStubCtrl.request_count()
+        assert index < replies.len()
+        http.ClientStubCtrl.set_default_reply(.Some(replies[index].clone()))
+        http.Client.open(request)?
+    }
+    ..
+}
+
+test "retry guidance is clamped and each transmission counted" {
+    let queue = transport_queue()?
+    defer queue.close()
+    let config = transport_config(2)?
+    let headers = http.ClientHeaders.new()
+    headers.set("Retry-After", "90")?
+    let replies: Vec<http.StubReply> = [.Ok { status: 429, headers: move headers }, .Ok { status: 503 }, .Ok { status: 200 }]
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "otlp" }])?
+    let events = provide { std.sys.Clock.Test, Capture, hemogram.Router(plan) } { batch() }
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), ScriptReplies(replies), Collector(config) } {
+        let start = std.sys.Clock.now()
+        let outcomes = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        let stats = ExportStats.snapshot()
+        assert outcomes.delivered == 2 && outcomes.total() == 2
+        assert stats.logs.attempts == 3 && stats.logs.retries == 2 && stats.logs.last_status == .Some(200u16)
+        assert stats.logs.uncertain_attempts == 0 && stats.traces.attempts == 0
+        assert std.sys.Clock.now() - start == 60_000_000
+        assert http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "permanent error partial success and unparseable acknowledgements stop immediately" {
+    let queue = transport_queue()?
+    defer queue.close()
+    let config = transport_config(3)?
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "otlp" }])?
+    let events = provide { std.sys.Clock.Test, Capture, hemogram.Router(plan) } { batch() }
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), Collector(config) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 400, body: [83u8, 69u8, 67u8] }))
+        let failed = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        assert failed.failed == 2 && http.ClientStubCtrl.request_count() == 1
+        assert ExportStats.snapshot().logs.last_status == .Some(400u16)
+
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: [10u8, 5u8, 8u8, 1u8, 18u8, 1u8, 88u8] }))
+        let partial = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        assert partial.rejected == 1 && partial.delivered == 1 && http.ClientStubCtrl.request_count() == 2
+
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: [10u8, 2u8, 8u8, 3u8] }))
+        let impossible = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        assert impossible.ambiguous == 2 && http.ClientStubCtrl.request_count() == 3
+
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: [10u8] }))
+        let malformed = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        assert malformed.ambiguous == 2 && http.ClientStubCtrl.request_count() == 4
+
+        let too_large: Vec<u8> = []
+        for _ in 0u64..33u64 { too_large.push(1u8) }
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: move too_large }))
+        let oversized = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        assert oversized.ambiguous == 2 && http.ClientStubCtrl.request_count() == 5
+        let stats = ExportStats.snapshot().logs
+        assert stats.partial_responses == 1 && stats.uncertain_attempts == 3 && stats.retries == 0
+        assert stats.outcomes.total() == 10 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "timeout and lost acknowledgement remain visible across retries" {
+    let queue = transport_queue()?
+    defer queue.close()
+    let config = transport_config(1)?
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "otlp" }])?
+    let events = provide { std.sys.Clock.Test, Capture, hemogram.Router(plan) } { batch() }
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), Collector(config) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Err { kind: .Timeout { phase: .Connect } }))
+        let disconnected = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        assert disconnected.failed == 2 && ExportStats.snapshot().logs.uncertain_attempts == 0
+        http.ClientStubCtrl.set_default_reply(.Some(.BodyErr { kind: .BodyRead { detail: "private response" } }))
+        let lost = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        let stats = ExportStats.snapshot().logs
+        assert lost.ambiguous == 2 && stats.uncertain_attempts == 2 && stats.retries == 2
+        assert stats.attempts == 4 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "shutdown bounds request timeouts and prevents a retry past the deadline" {
+    let queue = transport_queue()?
+    defer queue.close()
+    let config = transport_config(3)?
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "otlp" }])?
+    let events = provide { std.sys.Clock.Test, Capture, hemogram.Router(plan) } { batch() }
+    let stub = http.ClientStubConfig.with_default_reply(http.ClientStubConfig {}, .Err { kind: .Timeout { phase: .Header } })
+    provide { std.sys.Clock.Test, http.Client.Stub(move stub), Collector(config) } {
+        queue.stop(std.sys.Clock.now() + 8_000_000u64)
+        let lost = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        assert lost.ambiguous == 2 && ExportStats.snapshot().logs.attempts == 1
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1 && requests[0].timeout.total_ms == 8
+        std.sys.Clock.Test.advance(std.time.millis(8))
+        let abandoned = hemogram_async.Transport.deliver("otlp", events.view_of(), queue)
+        assert abandoned.abandoned == 2 && http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+priv shareable service InFlight {
+    fn wait_started() -> bool
+    fn release_reply()
+}
+
+priv layer LoseInFlight: http.Client, InFlight needs { http.Client, std.Log } {
+    let started: std.sync.Latch = std.sync.Latch.new(1)
+    let reply: std.sync.Latch = std.sync.Latch.new(1)
+
+    fn wait_started() -> bool { started.wait_timeout(std.time.seconds(5)) }
+    fn release_reply() { reply.count_down() }
+
+    fn open(request: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        std.Log.log(.Error, "test.transport", "internal diagnostic", [])
+        started.count_down()
+        assert reply.wait_timeout(std.time.seconds(5))
+        http.Client.open(request)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(requests: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(requests, max_in_flight)
+    }
+}
+
+test "shutdown joins a lost acknowledgement and drops pending work without exporter recursion" {
+    let queue = hemogram_async.Queue.new(hemogram_async.Config {
+        max_records: 2, max_bytes: 4096, batch_records: 1, batch_bytes: 4096,
+        flush_interval_ns: 1_000_000, shutdown_budget_ns: 8_000_000_000
+    })?
+    defer queue.close()
+    let config = transport_config(3)?
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "otlp" }])?
+    let stub = http.ClientStubConfig.with_default_reply(http.ClientStubConfig {}, .Err { kind: .Timeout { phase: .Header } })
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Test, Capture, hemogram_async.Queued("otlp", queue), CompletedOnly("otlp"),
+        hemogram.Router(plan), http.Client.Stub(move stub), LoseInFlight, Collector(config)
+    } {
+        scope {
+            let worker = fork { queue.run("otlp") }
+            hemogram.logger("shop").info("first")
+            assert InFlight.wait_started()
+            hemogram.logger("shop").info("second")
+            let cut = std.sys.Clock.now() + 8_000_000
+            queue.stop(cut)
+            std.sys.Clock.Test.advance(std.time.millis(8))
+            let interrupted = queue.flush(cut)
+            assert !interrupted.complete && interrupted.through == 2 && interrupted.settled == 0
+            InFlight.release_reply()
+            let joined = worker.join_ok()
+            assert joined
+        }
+        let stats = queue.stats()
+        assert stats.outcomes.ambiguous == 1 && stats.outcomes.abandoned == 1 && stats.outcomes.total() == 2
+        assert stats.recursive == 1 && stats.admitted == 2
+        assert stats.queued_bytes == 0 && stats.in_flight_bytes == 0
+        assert ExportStats.snapshot().logs.attempts == 1 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}

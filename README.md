@@ -23,6 +23,7 @@ In a Blood workspace, add Hemogram as a member with `package.blood` and `src/`. 
 - [Bounded capture and diagnostics](guides/capture.md)
 - [Rotating JSON Lines files](guides/files.md)
 - [Asynchronous delivery](guides/async-delivery.md)
+- [OpenTelemetry over HTTP](guides/otlp.md)
 - [Developing Hemogram](guides/development.md)
 - [Contributing](CONTRIBUTING.md) and [reporting security issues](SECURITY.md)
 - [Changelog](CHANGELOG.md)

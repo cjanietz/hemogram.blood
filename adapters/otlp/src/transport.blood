@@ -1,0 +1,263 @@
+namespace hemogram_otlp
+
+pub struct SignalStats {
+    pub attempts: u64 = 0
+    pub retries: u64 = 0
+    pub uncertain_attempts: u64 = 0
+    pub last_status: Option<u16> = .None
+    pub partial_responses: u64 = 0
+    pub outcomes: hemogram_async.Outcomes = hemogram_async.Outcomes {}
+}
+
+pub struct Statistics {
+    pub logs: SignalStats = SignalStats {}
+    pub traces: SignalStats = SignalStats {}
+}
+
+/// Sanitized collector statistics for this layer instance.
+pub shareable service ExportStats { fn snapshot() -> Statistics }
+
+@derive(Copy)
+priv struct Observation {
+    started: bool = false
+    status: Option<u16> = .None
+    retry_after_ns: Option<u64> = .None
+    retryable: bool = false
+    uncertain: bool = false
+}
+
+priv enum Payload {
+    Logs(otel.ExportLogsRequest),
+    Traces(otel.ExportTraceRequest)
+}
+
+priv fn retry_status(status: u16) -> bool {
+    status == 408u16 || status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn observe_error(mut info: Observation, error: http.ClientError) {
+    match error {
+        .Request { kind, .. } => match kind {
+            .Connect | .Dns | .Timeout { phase: .Connect } => { info.retryable = true }
+            .Transport | .BodyRead | .Timeout => {
+                info.retryable = true
+                info.uncertain = true
+            }
+            .Cancelled => { info.uncertain = true }
+            _ => {}
+        },
+        .Response { status, kind, .. } => {
+            info.status = .Some(status)
+            info.retryable = kind is .Status && retry_status(status)
+            info.uncertain = status >= 200u16 && status < 300u16
+        }
+    }
+}
+
+priv fn deadline_error() -> http.ClientError {
+    .Request { method: .Post, url: "", kind: .Cancelled }
+}
+
+priv layer ObserveAttempt(info: std.sync.Mutex<Observation>, queue: hemogram_async.Queue): http.Client
+    needs { http.Client, std.sys.Clock } {
+    fn open(request: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let bounded = request.clone()
+        if queue.shutdown_deadline() is .Some(deadline) {
+            let remaining_ms = std.u64.saturating_sub(deadline, std.sys.Clock.now()) / 1_000_000u64
+            if remaining_ms == 0 { fail deadline_error() }
+            let ms = std.num.min(bounded.timeout.total_ms, remaining_ms)
+            bounded.timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+        }
+        std.sync.Mutex.with<Observation, ()>(info) { mut state => state.started = true }
+        let outcome = try http.Client.open(bounded)
+        match move outcome {
+            .Ok(response) => {
+                let status = response.status
+                let retry_after_ns: Option<u64> = if response.header("Retry-After") is .Some(raw) {
+                    if http.parse_retry_after_secs(raw) is .Some(seconds) {
+                        .Some(std.u64.saturating_mul(seconds, 1_000_000_000u64))
+                    } else { .None }
+                } else { .None }
+                std.sync.Mutex.with<Observation, ()>(info) { mut state =>
+                    state.status = .Some(status)
+                    state.retryable = retry_status(status)
+                    state.uncertain = status >= 200u16 && status < 300u16
+                    state.retry_after_ns = retry_after_ns
+                }
+                move response
+            }
+            .Err(error) => {
+                std.sync.Mutex.with<Observation, ()>(info) { mut state => observe_error(mut state, error) }
+                fail move error
+            }
+        }
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        if queue.shutdown_deadline() is .Some(deadline) && std.sys.Clock.now() >= deadline {
+            fail deadline_error()
+        }
+        let outcome = try http.Client.read_body(mut handle, max_bytes)
+        match move outcome {
+            .Ok(chunk) => move chunk,
+            .Err(error) => {
+                std.sync.Mutex.with<Observation, ()>(info) { mut state =>
+                    observe_error(mut state, error)
+                    state.uncertain = true
+                }
+                fail move error
+            }
+        }
+    }
+    ..
+}
+
+priv fn run_attempt(config: otel.http.Config, payload: Payload, queue: hemogram_async.Queue,
+    info: std.sync.Mutex<Observation>) -> Option<(i64, bool)> needs { http.Client, std.sys.Clock } {
+    let single = config.clone()
+    single.max_retries = 0u32
+    let exporter = otel.http.Exporter.new(move single)
+    provide { ObserveAttempt(info, queue) } {
+        match payload {
+            .Logs(request) => {
+                let outcome: Option<otel.ExportLogsResponse> = try exporter.export_logs(request)
+                let .Some(reply) = outcome else { return .None }
+                if reply.partial_success is .Some(partial) { .Some((partial.rejected_log_records, true)) }
+                else { .Some((0i64, false)) }
+            }
+            .Traces(request) => {
+                let outcome: Option<otel.ExportTraceResponse> = try exporter.export_traces(request)
+                let .Some(reply) = outcome else { return .None }
+                if reply.partial_success is .Some(partial) { .Some((partial.rejected_spans, true)) }
+                else { .Some((0i64, false)) }
+            }
+        }
+    }
+}
+
+priv fn wait_retry(queue: hemogram_async.Queue, delay: u64) -> bool needs { std.sys.Clock } {
+    let until = std.u64.saturating_add(std.sys.Clock.now(), delay)
+    loop {
+        let now = std.sys.Clock.now()
+        if queue.shutdown_deadline() is .Some(deadline) && until >= deadline { return false }
+        if now >= until { return true }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 10_000_000u64)))
+    }
+}
+
+priv fn close_mutex<T: std.Portable>(move mutex: std.sync.Mutex<T>) {
+    let _ = std.sync.Mutex.into_inner(move mutex)
+}
+
+priv fn send(config: otel.http.Config, payload: Payload, count: u64, queue: hemogram_async.Queue,
+    mut stats: SignalStats) needs { http.Client, std.sys.Clock } {
+    let max_delay = config.max_backoff.ns.to_u64()
+    let delay = std.num.min(config.initial_backoff.ns.to_u64(), max_delay)
+    let uncertain = false
+    let attempts = 0u64
+    let request_info = std.sync.Mutex.new<Observation>(Observation {})
+    defer close_mutex<Observation>(move request_info)
+    loop {
+        std.sync.Mutex.with<Observation, ()>(request_info) { mut info => info = Observation {} }
+        let reply = run_attempt(config, payload, queue, request_info)
+        let info = std.sync.Mutex.with<Observation, Observation>(request_info) { mut observation => observation }
+        if info.started {
+            if attempts > 0 { stats.retries += 1 }
+            attempts += 1
+            stats.attempts += 1
+            stats.last_status = info.status
+        }
+        if reply is .Some(pair) {
+            let (rejected, partial) = pair
+            if rejected >= 0 && rejected.to_u64() <= count {
+                stats.outcomes.delivered += count - rejected.to_u64()
+                stats.outcomes.rejected += rejected.to_u64()
+                if partial { stats.partial_responses += 1 }
+                return
+            }
+        }
+        if info.uncertain {
+            stats.uncertain_attempts += 1
+            uncertain = true
+        }
+        if !info.retryable || attempts > config.max_retries.to_u64()
+            || !wait_retry(queue, std.num.min(info.retry_after_ns ?? delay, max_delay)) { break }
+        delay = std.num.min(std.u64.saturating_mul(delay, 2u64), max_delay)
+    }
+    if uncertain { stats.outcomes.ambiguous += count }
+    else if attempts == 0 && queue.shutdown_deadline() is .Some(_) { stats.outcomes.abandoned += count }
+    else { stats.outcomes.failed += count }
+}
+
+priv fn add_outcomes(mut total: hemogram_async.Outcomes, batch: hemogram_async.Outcomes) {
+    total.delivered += batch.delivered
+    total.failed += batch.failed
+    total.rejected += batch.rejected
+    total.ambiguous += batch.ambiguous
+    total.abandoned += batch.abandoned
+}
+
+priv fn add_stats(mut total: SignalStats, batch: SignalStats) {
+    total.attempts += batch.attempts
+    total.retries += batch.retries
+    total.uncertain_attempts += batch.uncertain_attempts
+    if batch.attempts > 0 { total.last_status = batch.last_status }
+    total.partial_responses += batch.partial_responses
+    add_outcomes(mut total.outcomes, batch.outcomes)
+}
+
+priv fn close_statistics(move counters: std.sync.Mutex<Statistics>) {
+    let _ = counters.into_inner()
+}
+
+/// Bind one collector transport to a queue worker and expose its signal counters.
+pub layer Collector(config: Config): hemogram_async.Transport, ExportStats needs { http.Client, std.sys.Clock } {
+    let counters: std.sync.Mutex<Statistics> = std.sync.Mutex.new<Statistics>(Statistics {})
+    defer close_statistics(move counters)
+
+    fn snapshot() -> Statistics {
+        std.sync.Mutex.with<Statistics, Statistics>(counters) { mut value => value.clone() }
+    }
+
+    fn deliver(sink: str, records: [hemogram.ProjectedRecord], queue: hemogram_async.Queue) -> hemogram_async.Outcomes {
+        let logs = Vec.new<otel.LogRecord>()
+        let spans = Vec.new<otel.SpanData>()
+        let result = hemogram_async.Outcomes {}
+        for record in records {
+            match record.record.kind {
+                .Event => logs.push(log_record(record)),
+                .SpanEnd => {
+                    if span_record(config, record) is .Some(span) { spans.push(move span) }
+                    else { result.failed += 1 }
+                }
+                .SpanBegin => { result.failed += 1 }
+            }
+        }
+        let measured = Statistics {}
+        if !logs.is_empty() {
+            let count = logs.len()
+            let payload = Payload.Logs(otel.ExportLogsRequest { resource_logs: [
+                otel.ResourceLogs { resource: config.resource.clone(), scope_logs: [
+                    otel.ScopeLogs { scope: config.scope.clone(), log_records: move logs }
+                ] }
+            ] })
+            send(config.logs, payload, count, queue, mut measured.logs)
+        }
+        if !spans.is_empty() {
+            let count = spans.len()
+            let payload = Payload.Traces(otel.ExportTraceRequest { resource_spans: [
+                otel.ResourceSpans { resource: config.resource.clone(), scope_spans: [
+                    otel.ScopeSpans { scope: config.scope.clone(), spans: move spans }
+                ] }
+            ] })
+            send(config.traces, payload, count, queue, mut measured.traces)
+        }
+        std.sync.Mutex.with<Statistics, ()>(counters) { mut state =>
+            add_stats(mut state.logs, measured.logs)
+            add_stats(mut state.traces, measured.traces)
+        }
+        add_outcomes(mut result, measured.logs.outcomes)
+        add_outcomes(mut result, measured.traces.outcomes)
+        result
+    }
+}
