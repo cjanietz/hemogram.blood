@@ -1,0 +1,128 @@
+namespace hemogram_async
+
+@derive(Copy)
+pub struct Config {
+    pub max_records: u64
+    pub max_bytes: u64
+    pub batch_records: u64
+    pub batch_bytes: u64
+    pub flush_interval_ns: u64
+    pub shutdown_budget_ns: u64
+}
+
+@derive(Copy, Eq)
+pub enum ConfigError { Capacity, Batch, Interval, Shutdown }
+
+@derive(Copy, Eq)
+pub enum Admission { Admitted, Oversize, Full, Closing, Recursive }
+
+pub struct Statistics {
+    pub offered: u64 = 0
+    pub admitted: u64 = 0
+    pub full: u64 = 0
+    pub oversized: u64 = 0
+    pub closing: u64 = 0
+    pub recursive: u64 = 0
+    pub queued: u64 = 0
+    pub queued_bytes: u64 = 0
+    pub in_flight: u64 = 0
+    pub in_flight_bytes: u64 = 0
+    pub high_records: u64 = 0
+    pub high_bytes: u64 = 0
+    pub outcomes: Outcomes = Outcomes {}
+}
+
+priv struct QueueEntry {
+    record: hemogram.ProjectedRecord
+    bytes: u64
+    enqueued_ns: u64
+}
+
+priv struct QueueState {
+    config: Config
+    pending: std.VecDeque<QueueEntry>
+    counts: Statistics = Statistics {}
+    stop_at: Option<u64> = .None
+    worker: Option<u64> = .None
+    done: bool = false
+    next_barrier: u64 = 0
+    barriers: Vec<Barrier> = []
+}
+
+/// Caller-owned queue. Bind and run one worker, then stop and join it before close.
+pub struct Queue {
+    priv inner: std.sync.Shared<std.sync.Mutex<QueueState>>
+    priv signal: std.sync.Channel<u8>
+}
+
+pub fn Queue.new(config: Config) -> Queue fails { ConfigError } {
+    if config.max_records == 0 || config.max_bytes == 0 { fail .Capacity }
+    if config.batch_records == 0 || config.batch_bytes == 0
+        || config.batch_records > config.max_records || config.batch_bytes > config.max_bytes { fail .Batch }
+    if config.flush_interval_ns == 0 { fail .Interval }
+    if config.shutdown_budget_ns == 0 { fail .Shutdown }
+    let state = QueueState { config, pending: std.VecDeque.new<QueueEntry>() }
+    Queue { inner: std.sync.Shared.new_mutex<QueueState>(move state), signal: std.sync.Channel.new<u8>(1) }
+}
+
+pub fn Queue.stats(queue: Queue) -> Statistics {
+    std.sync.Shared.with_mutex<QueueState, Statistics>(queue.inner) { mut state => state.counts.clone() }
+}
+
+pub fn Queue.close(move queue: Queue) {
+    let Queue { inner, signal } = move queue
+    std.sync.Channel.release(move signal)
+    std.sync.Shared.release_mutex<QueueState>(move inner)
+}
+
+priv fn signal_worker(queue: Queue) { let _ = queue.signal.try_send(1u8) }
+
+priv fn work_id() -> u64 {
+    let job = std.tasks.job_id()
+    if job > 0 { job } else { std.perf.thread_id() }
+}
+
+fn Queue.offer(queue: Queue, record: hemogram.ProjectedRecord) -> Admission needs { std.sys.Clock } {
+    let bytes = std.u64.saturating_add(record.accounted_bytes(), std.mem.size_of<QueueEntry>() - std.mem.size_of<hemogram.ProjectedRecord>())
+    let now = std.sys.Clock.now()
+    let result = std.sync.Shared.with_mutex<QueueState, Admission>(queue.inner) { mut state =>
+        state.counts.offered += 1
+        if state.worker == .Some(work_id()) {
+            state.counts.recursive += 1
+            return .Recursive
+        }
+        if state.stop_at is .Some(_) {
+            state.counts.closing += 1
+            return .Closing
+        }
+        if bytes > state.config.batch_bytes {
+            state.counts.oversized += 1
+            return .Oversize
+        }
+        let resident = state.counts.queued + state.counts.in_flight
+        let resident_bytes = state.counts.queued_bytes + state.counts.in_flight_bytes
+        if resident >= state.config.max_records || resident_bytes > state.config.max_bytes - bytes {
+            state.counts.full += 1
+            return .Full
+        }
+        state.pending.push_back(QueueEntry { record: record.clone(), bytes, enqueued_ns: now })
+        state.counts.admitted += 1
+        state.counts.queued += 1
+        state.counts.queued_bytes += bytes
+        state.counts.high_records = std.num.max(state.counts.high_records, resident + 1)
+        state.counts.high_bytes = std.num.max(state.counts.high_bytes, resident_bytes + bytes)
+        .Admitted
+    }
+    if result == .Admitted { signal_worker(queue) }
+    result
+}
+
+/// Bind this queue as one Hemogram destination. Success acknowledges in-memory admission.
+pub layer Queued(name: str, queue: Queue): hemogram.Output needs { hemogram.Output, std.sys.Clock } {
+    fn supports(sink: str) -> bool { sink == name || hemogram.Output.supports(sink) }
+
+    fn write(sink: str, record: hemogram.ProjectedRecord) -> bool {
+        if sink == name { return queue.offer(record) == .Admitted }
+        hemogram.Output.write(sink, record)
+    }
+}

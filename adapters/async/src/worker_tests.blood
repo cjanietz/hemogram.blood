@@ -1,0 +1,218 @@
+namespace hemogram_async
+
+priv shareable service Gates {
+    fn wait_first() -> bool
+    fn release_first()
+    fn wait_later() -> bool
+    fn release_later()
+}
+
+priv layer GatedTransport: Transport, Gates needs { std.sys.Clock } {
+    let first_started: std.sync.Latch = std.sync.Latch.new(1)
+    let first_release: std.sync.Latch = std.sync.Latch.new(1)
+    let later_started: std.sync.Latch = std.sync.Latch.new(1)
+    let later_release: std.sync.Latch = std.sync.Latch.new(1)
+
+    fn wait_first() -> bool { first_started.wait_timeout(std.time.seconds(5)) }
+    fn release_first() { first_release.count_down() }
+    fn wait_later() -> bool { later_started.wait_timeout(std.time.seconds(5)) }
+    fn release_later() { later_release.count_down() }
+
+    fn deliver(sink: str, records: [hemogram.ProjectedRecord], queue: Queue) -> Outcomes {
+        assert records.len > 0 && queue.offer(records[0]) == .Recursive
+        if sink == "fast" { return Outcomes { delivered: records.len } }
+        if records[0].record.msg == "first" {
+            assert records.len == 1
+            first_started.count_down()
+            assert first_release.wait_timeout(std.time.seconds(5))
+            return Outcomes { failed: 1 }
+        }
+        assert records.len == 2 && records[0].record.msg == "later 1" && records[1].record.msg == "later 2"
+        later_started.count_down()
+        assert later_release.wait_timeout(std.time.seconds(5))
+        Outcomes { delivered: 2 }
+    }
+}
+
+test "explicit flush reports its prefix while later transport and another sink overlap" {
+    let config = test_config(4)
+    config.batch_records = 2
+    config.flush_interval_ns = 30_000_000_000
+    let slow = Queue.new(config)?
+    defer slow.close()
+    let fast = Queue.new(test_config(1))?
+    defer fast.close()
+    let plan = hemogram.Plan.new([
+        hemogram.Route { sink: "slow" }, hemogram.Route { sink: "fast", channel: "fast" }
+    ])?
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Test, Mirror, Queued("slow", slow), Queued("fast", fast), hemogram.Router(plan),
+        GatedTransport
+    } {
+        scope {
+            let slow_worker = fork { slow.run("slow") }
+            let fast_worker = fork { fast.run("fast") }
+            let source = hemogram.logger("shop")
+            source.info("first")
+            let flushing = fork { slow.flush(std.u64.MAX) }
+            assert Gates.wait_first()
+            source.on("fast").info("independent")
+            let sent = fast.flush(std.u64.MAX)
+            assert sent.complete && sent.outcomes.delivered == 1 && slow.stats().in_flight == 1
+
+            source.info("later 1")
+            source.info("later 2")
+            let pending = slow.stats()
+            assert pending.queued == 2 && pending.in_flight == 1 && pending.high_records == 3
+            Gates.release_first()
+            assert Gates.wait_later()
+            let barrier = flushing.join_ok()
+            assert barrier.complete && barrier.through == 1 && barrier.settled == 1 && barrier.outcomes.failed == 1
+            assert barrier.outcomes.delivered == 0 && slow.stats().in_flight == 2
+            Gates.release_later()
+            slow.stop(std.u64.MAX)
+            fast.stop(std.u64.MAX)
+            let slow_done = slow_worker.join_ok()
+            let fast_done = fast_worker.join_ok()
+            assert slow_done && fast_done
+        }
+    }
+    let counts = slow.stats()
+    assert counts.admitted == 3 && counts.outcomes.failed == 1 && counts.outcomes.delivered == 2
+    assert counts.recursive == 2 && counts.offered == 5 && counts.queued == 0 && counts.in_flight == 0
+}
+
+priv shareable service IntervalCheck {
+    fn called() -> bool
+    fn wait() -> bool
+}
+
+priv layer ObserveInterval: Transport, IntervalCheck {
+    let arrival: std.sync.Latch = std.sync.Latch.new(1)
+    fn called() -> bool { arrival.count() == 0 }
+    fn wait() -> bool { arrival.wait_timeout(std.time.seconds(5)) }
+
+    fn deliver(_sink: str, records: [hemogram.ProjectedRecord], _queue: Queue) -> Outcomes {
+        arrival.count_down()
+        Outcomes { delivered: records.len }
+    }
+}
+
+test "clock advancement triggers an undersized batch at its interval" {
+    let config = test_config(4)
+    config.flush_interval_ns = 10_000_000
+    let queue = Queue.new(config)?
+    defer queue.close()
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "interval" }])?
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, Mirror, Queued("interval", queue), hemogram.Router(plan), ObserveInterval } {
+        scope {
+            let worker = fork { queue.run("interval") }
+            hemogram.logger("clock").info("interval")
+            std.sys.Clock.Test.advance(std.time.nanos(9_000_000))
+            signal_worker(queue)
+            assert queue.stats().queued == 1 && !IntervalCheck.called()
+            std.sys.Clock.Test.advance(std.time.nanos(1_000_000))
+            signal_worker(queue)
+            assert IntervalCheck.wait()
+            queue.stop(std.u64.MAX)
+            assert worker.join_ok()
+        }
+    }
+    assert queue.stats().outcomes.delivered == 1 && queue.stats().outcomes.abandoned == 0
+}
+
+priv shareable service DeadlineProbe {
+    fn wait_started() -> bool
+    fn release_attempt()
+}
+
+priv layer DeadlineTransport: Transport, DeadlineProbe needs { std.sys.Clock } {
+    let started: std.sync.Latch = std.sync.Latch.new(1)
+    let release: std.sync.Latch = std.sync.Latch.new(1)
+
+    fn wait_started() -> bool { started.wait_timeout(std.time.seconds(5)) }
+    fn release_attempt() { release.count_down() }
+
+    fn deliver(sink: str, records: [hemogram.ProjectedRecord], queue: Queue) -> Outcomes {
+        if sink == "fast" { return Outcomes { rejected: records.len } }
+        started.count_down()
+        assert release.wait_timeout(std.time.seconds(5))
+        assert queue.shutdown_deadline() is .Some(deadline) && std.sys.Clock.now() >= deadline
+        Outcomes { ambiguous: records.len }
+    }
+}
+
+test "shared shutdown deadline keeps in flight bytes and reports every outcome" {
+    let config = test_config(2)
+    config.batch_records = 1
+    let slow = Queue.new(config)?
+    defer slow.close()
+    let fast = Queue.new(config)?
+    defer fast.close()
+    let plan = hemogram.Plan.new([
+        hemogram.Route { sink: "slow" }, hemogram.Route { sink: "fast", channel: "fast" }
+    ])?
+    provide {
+        std.tasks.PoolTasks, std.sys.Clock.Test, Mirror, Queued("slow", slow), Queued("fast", fast), hemogram.Router(plan), DeadlineTransport
+    } {
+        scope {
+            let slow_worker = fork { slow.run("slow") }
+            let fast_worker = fork { fast.run("fast") }
+            let source = hemogram.logger("shop")
+            source.info("will be in flight")
+            assert DeadlineProbe.wait_started()
+            source.info("pending until deadline")
+            source.info("rejected full")
+            source.info(std.text.repeat("x", 4096))
+            source.on("unconfigured").info("filtered")
+            source.on("fast").info("collector rejected")
+            let fast_result = fast.flush(std.u64.MAX)
+            assert fast_result.outcomes.rejected == 1 && fast_result.complete
+
+            let endpoint = std.sys.Clock.now() + 100
+            slow.stop(endpoint)
+            fast.stop(endpoint)
+            slow.stop(endpoint + 100)
+            assert slow.shutdown_deadline() == .Some(endpoint) && fast.shutdown_deadline() == .Some(endpoint)
+            source.info("reject while closing")
+            let current = slow.stats()
+            assert current.in_flight == 1 && current.in_flight_bytes > 0 && current.queued == 1
+            assert current.high_records == 2 && current.high_bytes <= config.max_bytes
+            std.sys.Clock.Test.advance(std.time.nanos(100))
+            let deadline_result = slow.flush(endpoint)
+            assert !deadline_result.complete && deadline_result.through == 2 && deadline_result.settled == 0
+            DeadlineProbe.release_attempt()
+            let slow_done = slow_worker.join_ok()
+            let fast_done = fast_worker.join_ok()
+            assert slow_done && fast_done
+            assert !slow.run("slow")
+        }
+    }
+    let settled = slow.stats()
+    assert settled.offered == 5 && settled.admitted == 2 && settled.full == 1
+    assert settled.oversized == 1 && settled.closing == 1 && settled.recursive == 0
+    assert settled.outcomes.ambiguous == 1 && settled.outcomes.abandoned == 1
+    assert settled.outcomes.total() == settled.admitted
+    assert settled.queued == 0 && settled.in_flight == 0 && settled.queued_bytes == 0 && settled.in_flight_bytes == 0
+}
+
+test "cancelling an idle worker abandons its pending batch and stops admission" {
+    let config = test_config(4)
+    config.flush_interval_ns = 30_000_000_000
+    let queue = Queue.new(config)?
+    defer queue.close()
+    let worker_started = std.sync.Latch.new(1)
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "interval" }])?
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, Mirror, Queued("interval", queue), hemogram.Router(plan), ObserveInterval } {
+        hemogram.logger("shop").info("pending")
+        scope {
+            let worker = fork { worker_started.count_down(); queue.run("interval") }
+            assert worker_started.wait_timeout(std.time.seconds(5))
+            worker.cancel()
+        }
+        hemogram.logger("shop").info("closing")
+        let stats = queue.stats()
+        assert stats.admitted == 1 && stats.outcomes.abandoned == 1
+        assert stats.queued == 0 && stats.in_flight == 0 && stats.closing == 1 && !IntervalCheck.called()
+    }
+}

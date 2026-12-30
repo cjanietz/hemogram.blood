@@ -1,0 +1,91 @@
+namespace hemogram_async
+
+priv fn test_config(max_records: u64) -> Config {
+    Config { max_records, max_bytes: 4096, batch_records: max_records, batch_bytes: 4096,
+             flush_interval_ns: 1_000_000, shutdown_budget_ns: 2_000_000_000 }
+}
+
+priv fn expect_invalid(config: Config, expected: ConfigError) {
+    match (try Queue.new(config)) {
+        .Ok(queue) => { queue.close(); assert false },
+        .Err(error) => assert error == expected
+    }
+}
+
+test "invalid queue and batch limits are rejected before admission" {
+    expect_invalid(test_config(0), .Capacity)
+    let config = test_config(2)
+    config.batch_records = 3
+    expect_invalid(config, .Batch)
+    config.batch_records = 2
+    config.batch_bytes = 4097
+    expect_invalid(config, .Batch)
+    config.batch_bytes = 4096
+    config.flush_interval_ns = 0
+    expect_invalid(config, .Interval)
+    config.flush_interval_ns = 10
+    config.shutdown_budget_ns = 0
+    expect_invalid(config, .Shutdown)
+}
+
+priv shareable service MirrorStats { fn mirrored() -> u64 }
+
+priv layer Mirror: hemogram.Output, MirrorStats {
+    let received: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn supports(sink: str) -> bool { sink == "mirror" }
+    fn write(sink: str, _record: hemogram.ProjectedRecord) -> bool {
+        if sink != "mirror" { return false }
+        let _ = received.fetch_add(1, .Relaxed)
+        true
+    }
+    fn mirrored() -> u64 { received.load(.Relaxed) }
+}
+
+test "paused queue drops newest and holds only independent approved copies" {
+    let queue = Queue.new(test_config(2))?
+    defer queue.close()
+    let plan = hemogram.Plan.new([
+        hemogram.Route { sink: "worker", keep: ["request_id"] },
+        hemogram.Route { sink: "mirror" }
+    ])?
+    provide { std.sys.Clock.Test, Mirror, Queued("worker", queue), hemogram.Router(plan) } {
+        let out = hemogram.logger("shop")
+        for i in 1u64..4u64 {
+            let id = "request/$i"
+            out.info("record $i", [.Str("request_id", id), .Str("private", "private sentinel")])
+        }
+        assert MirrorStats.mirrored() == 3 && hemogram.Stats.failed_writes() == 1
+    }
+    let counts = queue.stats()
+    assert counts.offered == 3 && counts.admitted == 2 && counts.full == 1 && counts.oversized == 0
+    assert counts.queued == 2 && counts.in_flight == 0 && counts.high_records == 2
+    assert counts.high_bytes == counts.queued_bytes && counts.high_bytes <= 4096
+    std.sync.Shared.with_mutex<QueueState, ()>(queue.inner) { mut state =>
+        for i in 0u64..2u64 {
+            let .Some(entry) = state.pending.get(i) else { assert false; return }
+            let number = i + 1
+            assert entry.record.record.msg == "record $number"
+            let fields = entry.record.record.fields
+            assert fields.len() == 2 && fields[1].key == "request_id"
+            assert fields[1].value is .Str(id) && id == "request/$number"
+        }
+    }
+}
+
+test "async byte limit and oversize checks preserve admitted work" {
+    let config = test_config(4)
+    config.batch_bytes = 650
+    config.max_bytes = 650
+    let queue = Queue.new(config)?
+    defer queue.close()
+    let plan = hemogram.Plan.new([hemogram.Route { sink: "worker" }])?
+    provide { std.sys.Clock.Test, Mirror, Queued("worker", queue), hemogram.Router(plan) } {
+        let out = hemogram.logger("shop")
+        out.info(std.text.repeat("x", 256))
+        out.info(std.text.repeat("y", 256))
+        out.info(std.text.repeat("z", 900))
+    }
+    let stats = queue.stats()
+    assert stats.offered == 3 && stats.admitted == 1 && stats.full == 1 && stats.oversized == 1
+    assert stats.high_bytes == stats.queued_bytes && stats.high_bytes <= 650
+}

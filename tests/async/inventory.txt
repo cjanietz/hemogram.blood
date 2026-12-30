@@ -1,0 +1,7 @@
+hemogram_async.async byte limit and oversize checks preserve admitted work
+hemogram_async.cancelling an idle worker abandons its pending batch and stops admission
+hemogram_async.clock advancement triggers an undersized batch at its interval
+hemogram_async.explicit flush reports its prefix while later transport and another sink overlap
+hemogram_async.invalid queue and batch limits are rejected before admission
+hemogram_async.paused queue drops newest and holds only independent approved copies
+hemogram_async.shared shutdown deadline keeps in flight bytes and reports every outcome

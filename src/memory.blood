@@ -75,16 +75,8 @@ pub fn Memory.Buffer.close(move buffer: Memory.Buffer) {
 }
 
 priv fn memory_record_bytes(projected: ProjectedRecord) -> u64 {
-    let record = projected.record
-    let bytes = std.mem.size_of<MemoryEntry>()
-    bytes = std.u64.saturating_add(bytes, record.target.len())
-    bytes = std.u64.saturating_add(bytes, record.msg.len())
-    for field in record.fields {
-        bytes = std.u64.saturating_add(bytes, std.mem.size_of<log.OwnedField>())
-        bytes = std.u64.saturating_add(bytes, field.key.len())
-        if field.value is .Str(text) { bytes = std.u64.saturating_add(bytes, text.len()) }
-    }
-    bytes
+    let overhead = std.mem.size_of<MemoryEntry>() - std.mem.size_of<ProjectedRecord>()
+    std.u64.saturating_add(overhead, projected.accounted_bytes())
 }
 
 priv fn push_memory(buffer: Memory.Buffer, projected: ProjectedRecord) -> bool {

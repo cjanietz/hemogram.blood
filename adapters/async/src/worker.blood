@@ -1,0 +1,211 @@
+namespace hemogram_async
+
+@derive(Copy)
+pub struct Outcomes {
+    pub delivered: u64 = 0
+    pub failed: u64 = 0
+    pub rejected: u64 = 0
+    pub ambiguous: u64 = 0
+    pub abandoned: u64 = 0
+}
+
+pub fn Outcomes.total(outcomes: Outcomes) -> u64 {
+    let known = std.u64.saturating_add(outcomes.delivered, outcomes.failed)
+    let partial = std.u64.saturating_add(outcomes.rejected, outcomes.ambiguous)
+    std.u64.saturating_add(std.u64.saturating_add(known, partial), outcomes.abandoned)
+}
+
+/// A batch transport reports exactly one terminal outcome per supplied record.
+pub shareable service Transport {
+    fn deliver(sink: str, records: [hemogram.ProjectedRecord], queue: Queue) -> Outcomes
+}
+
+@derive(Copy)
+pub struct FlushResult {
+    pub through: u64
+    pub settled: u64
+    pub outcomes: Outcomes
+    pub complete: bool
+}
+
+@derive(Copy)
+priv struct Barrier {
+    id: u64
+    through: u64
+    result: Option<Outcomes> = .None
+}
+
+priv struct Batch {
+    records: Vec<hemogram.ProjectedRecord>
+    bytes: u64
+}
+
+priv enum WorkerStep { Wait(u64), Send(Batch), Done }
+
+priv const CONTROL_POLL_NS: u64 = 1_000_000
+
+priv fn complete_barriers(mut state: QueueState) {
+    let settled = state.counts.outcomes.total()
+    for i in 0..state.barriers.len() {
+        if state.barriers[i].result is .None && state.barriers[i].through <= settled {
+            state.barriers[i].result = .Some(state.counts.outcomes)
+        }
+    }
+}
+
+priv fn start_barrier(queue: Queue) -> u64 {
+    std.sync.Shared.with_mutex<QueueState, u64>(queue.inner) { mut state =>
+        state.next_barrier += 1
+        let id = state.next_barrier
+        state.barriers.push(Barrier { id, through: state.counts.admitted })
+        complete_barriers(mut state)
+        id
+    }
+}
+
+priv fn read_barrier(queue: Queue, id: u64, expired: bool) -> Option<FlushResult> {
+    std.sync.Shared.with_mutex<QueueState, Option<FlushResult>>(queue.inner) { mut state =>
+        for i in 0..state.barriers.len() {
+            let barrier = state.barriers[i]
+            if barrier.id != id { continue }
+            if barrier.result is .None && !expired { return .None }
+            let result = FlushResult {
+                through: barrier.through, settled: (barrier.result ?? state.counts.outcomes).total(),
+                outcomes: barrier.result ?? state.counts.outcomes, complete: barrier.result is .Some(_)
+            }
+            let .Ok(_) = try state.barriers.swap_remove(i) else { return .None }
+            return .Some(result)
+        }
+        .None
+    }
+}
+
+/// Wait for the records admitted before this call, up to an absolute monotonic deadline.
+pub fn Queue.flush(queue: Queue, deadline_ns: u64) -> FlushResult needs { std.sys.Clock, std.tasks.Tasks } {
+    let id = start_barrier(queue)
+    signal_worker(queue)
+    scope {
+        let token = std.tasks.scope_token()
+        loop {
+            let now = std.sys.Clock.now()
+            let expired = now >= deadline_ns || token.is_cancelled()
+            if read_barrier(queue, id, expired) is .Some(result) { return result }
+            let delay = std.num.min(CONTROL_POLL_NS, std.u64.saturating_sub(deadline_ns, now))
+            if (try std.tasks.sleep(std.time.nanos(delay))) is .Err(_) {
+                if read_barrier(queue, id, true) is .Some(result) { return result }
+            }
+        }
+    }
+}
+
+/// Begin draining. Pass the same absolute deadline to every destination before joining.
+pub fn Queue.stop(queue: Queue, deadline_ns: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<QueueState, ()>(queue.inner) { mut state =>
+        let deadline = std.num.min(deadline_ns, std.u64.saturating_add(now, state.config.shutdown_budget_ns))
+        state.stop_at = .Some(std.num.min(deadline, state.stop_at ?? deadline))
+    }
+    signal_worker(queue)
+}
+
+pub fn Queue.shutdown_deadline(queue: Queue) -> Option<u64> {
+    std.sync.Shared.with_mutex<QueueState, Option<u64>>(queue.inner) { mut state => state.stop_at }
+}
+
+priv fn finish_worker(mut state: QueueState) {
+    let settled = state.counts.outcomes.total()
+    for i in 0..state.barriers.len() {
+        if state.barriers[i].result is .None {
+            let prefix = state.counts.outcomes
+            prefix.abandoned += state.barriers[i].through - settled
+            state.barriers[i].result = .Some(prefix)
+        }
+    }
+    state.counts.outcomes.abandoned += state.counts.queued
+    state.pending.clear()
+    state.counts.queued = 0
+    state.counts.queued_bytes = 0
+    state.worker = .None
+    state.done = true
+}
+
+priv fn take_batch(mut state: QueueState, max_records: u64) -> Batch {
+    let records: Vec<hemogram.ProjectedRecord> = Vec.new<hemogram.ProjectedRecord>()
+    let bytes = 0u64
+    while records.len() < max_records {
+        let .Some(next) = state.pending.get(0) else { break }
+        if next.bytes > state.config.batch_bytes - bytes { break }
+        let .Some(entry) = state.pending.pop_front() else { break }
+        bytes += entry.bytes
+        records.push(move entry.record)
+    }
+    state.counts.in_flight = records.len()
+    state.counts.in_flight_bytes = bytes
+    state.counts.queued -= records.len()
+    state.counts.queued_bytes -= bytes
+    Batch { records: move records, bytes }
+}
+
+priv fn next_step(queue: Queue, now: u64, cancelled: bool) -> WorkerStep {
+    std.sync.Shared.with_mutex<QueueState, WorkerStep>(queue.inner) { mut state =>
+        if cancelled { state.stop_at = .Some(std.num.min(now, state.stop_at ?? now)) }
+        if state.stop_at is .Some(deadline) && (now >= deadline || state.pending.len() == 0) {
+            finish_worker(mut state)
+            return .Done
+        }
+        let .Some(first) = state.pending.get(0) else { return .Wait(100_000_000) }
+        let settled = state.counts.outcomes.total()
+        let limit = state.config.batch_records
+        let flushing = false
+        for barrier in state.barriers {
+            if barrier.result is .None {
+                limit = std.num.min(limit, barrier.through - settled)
+                flushing = true
+            }
+        }
+        let due = std.u64.saturating_add(first.enqueued_ns, state.config.flush_interval_ns)
+        if flushing || state.stop_at is .Some(_) || now >= due || state.counts.queued >= state.config.batch_records
+            || state.counts.queued_bytes >= state.config.batch_bytes {
+            return .Send(take_batch(mut state, limit))
+        }
+        .Wait(due - now)
+    }
+}
+
+priv fn settle(queue: Queue, result: Outcomes, batch: Batch) {
+    let outcome = if result.total() == batch.records.len() { result } else { Outcomes { failed: batch.records.len() } }
+    std.sync.Shared.with_mutex<QueueState, ()>(queue.inner) { mut state =>
+        state.counts.outcomes.delivered += outcome.delivered
+        state.counts.outcomes.failed += outcome.failed
+        state.counts.outcomes.rejected += outcome.rejected
+        state.counts.outcomes.ambiguous += outcome.ambiguous
+        state.counts.outcomes.abandoned += outcome.abandoned
+        state.counts.in_flight -= batch.records.len()
+        state.counts.in_flight_bytes -= batch.bytes
+        complete_barriers(mut state)
+    }
+}
+
+/// Run in one scoped worker. False means this queue already has a worker or has finished.
+pub fn Queue.run(queue: Queue, sink: str) -> bool needs { Transport, std.sys.Clock, std.tasks.Tasks } {
+    let job = work_id()
+    let claimed = std.sync.Shared.with_mutex<QueueState, bool>(queue.inner) { mut state =>
+        if state.worker is .Some(_) || state.done { return false }
+        state.worker = .Some(job)
+        true
+    }
+    if !claimed { return false }
+    scope {
+        let token = std.tasks.scope_token()
+        loop {
+            match next_step(queue, std.sys.Clock.now(), token.is_cancelled()) {
+                .Done => return true,
+                .Wait(delay) => { let _ = queue.signal.recv_timeout(delay) },
+                .Send(batch) => {
+                    let result = Transport.deliver(sink, batch.records, queue)
+                    settle(queue, result, batch)
+                }
+            }
+        }
+    }
+}

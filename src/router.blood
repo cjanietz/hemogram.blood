@@ -20,6 +20,20 @@ pub struct ProjectedRecord {
     pub span: Option<SpanMetadata> = .None
 }
 
+/// Byte charge for a stored projected record and its owned property values.
+pub fn ProjectedRecord.accounted_bytes(projected: ProjectedRecord) -> u64 {
+    let record = projected.record
+    let bytes = std.mem.size_of<ProjectedRecord>()
+    bytes = std.u64.saturating_add(bytes, record.target.len())
+    bytes = std.u64.saturating_add(bytes, record.msg.len())
+    for field in record.fields {
+        bytes = std.u64.saturating_add(bytes, std.mem.size_of<log.OwnedField>())
+        bytes = std.u64.saturating_add(bytes, field.key.len())
+        if field.value is .Str(text) { bytes = std.u64.saturating_add(bytes, text.len()) }
+    }
+    bytes
+}
+
 pub struct UnknownSink { pub name: str }
 
 /// Send a captured record through a new route policy without writing it back to its source sink.
