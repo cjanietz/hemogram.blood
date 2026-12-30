@@ -1,0 +1,43 @@
+name: Blood checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: ${{ matrix.suite }}
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(github.event_name == 'schedule' && '["asan", "ubsan"]' || '["verify"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Blood 0.0.26
+        run: |
+          sh tests/toolchain.sh install "$RUNNER_TEMP/hemogram-blood"
+          printf '%s\n' "$RUNNER_TEMP/hemogram-blood" >> "$GITHUB_PATH"
+      - name: Fetch the locked dependency
+        run: |
+          export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_PKG_CACHE="$RUNNER_TEMP/hemogram-deps"
+          blood pkg fetch
+      - name: Verify the package and standalone consumer offline
+        env:
+          HEMOGRAM_DEPS: ${{ runner.temp }}/hemogram-deps
+          HEMOGRAM_SUITE: ${{ matrix.suite }}
+        run: |
+          case "$HEMOGRAM_SUITE" in
+            verify) sh tests/verify.sh ;;
+            asan) sh tests/verify.sh --asan ;;
+            ubsan) sh tests/verify.sh --ubsan ;;
+            *) exit 1 ;;
+          esac

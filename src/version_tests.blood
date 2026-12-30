@@ -1,0 +1,5 @@
+namespace hemogram
+
+test "hemogram package version" {
+    assert version() == "0.1.0"
+}

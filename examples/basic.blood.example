@@ -1,0 +1,5 @@
+namespace client
+
+test "hemogram consumer version" {
+    assert hemogram.version() == "0.1.0"
+}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-label="Hemogram favicon">
+<title>Hemogram favicon</title>
+  <g fill="#dc1f3a" fill-rule="evenodd">
+    <path data-part="tip" d="M7.14 .64C7.53-.05 8.47-.05 8.86 .64L11 4H5Z"/>
+    <path data-part="H" d="M4.38 5H6V7.25H10V5H11.62L13.22 7.61C14.03 8.97 14.19 10.64 13.63 12H10V9.75H6V12H2.37C1.81 10.64 1.97 8.97 2.78 7.61Z"/>
+    <path data-part="bowl" d="M2.92 13H13.08C12.04 14.82 10.17 15.92 8 15.92S3.96 14.82 2.92 13Z"/>
+  </g>
+</svg>
