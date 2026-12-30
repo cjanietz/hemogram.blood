@@ -1,0 +1,120 @@
+namespace hemogram
+
+priv struct MemoryEntry {
+    bytes: u64
+    projected: ProjectedRecord
+}
+
+priv struct MemoryState {
+    max_records: u64
+    max_bytes: u64
+    entries: std.VecDeque<MemoryEntry>
+    bytes: u64 = 0
+    evicted: u64 = 0
+    oversized: u64 = 0
+    disabled: u64 = 0
+}
+
+/// A caller-owned buffer. Close it once after all providers using it have finished.
+pub struct Memory.Buffer {
+    priv inner: std.sync.Shared<std.sync.Mutex<MemoryState>>
+}
+
+@derive(Copy)
+pub struct Memory.Statistics {
+    pub retained_records: u64
+    pub retained_bytes: u64
+    pub evicted: u64
+    pub oversized: u64
+    pub disabled: u64
+}
+
+pub fn Memory.Buffer.new(max_records: u64, max_bytes: u64) -> Memory.Buffer {
+    let state = MemoryState { max_records, max_bytes, entries: std.VecDeque.new<MemoryEntry>() }
+    Memory.Buffer { inner: std.sync.Shared.new_mutex<MemoryState>(move state) }
+}
+
+pub fn Memory.Buffer.stats(buffer: Memory.Buffer) -> Memory.Statistics {
+    std.sync.Shared.with_mutex<MemoryState, Memory.Statistics>(buffer.inner) { mut state =>
+        Memory.Statistics {
+            retained_records: state.entries.len(), retained_bytes: state.bytes,
+            evicted: state.evicted, oversized: state.oversized, disabled: state.disabled
+        }
+    }
+}
+
+pub fn Memory.Buffer.snapshot(buffer: Memory.Buffer) -> Vec<ProjectedRecord> {
+    std.sync.Shared.with_mutex<MemoryState, Vec<ProjectedRecord>>(buffer.inner) { mut state =>
+        let out: Vec<ProjectedRecord> = Vec.with_capacity(state.entries.len())
+        for i in 0..state.entries.len() {
+            if state.entries.get(i) is .Some(entry) { out.push(entry.projected.clone()) }
+        }
+        move out
+    }
+}
+
+pub fn Memory.Buffer.drain(buffer: Memory.Buffer) -> Vec<ProjectedRecord> {
+    std.sync.Shared.with_mutex<MemoryState, Vec<ProjectedRecord>>(buffer.inner) { mut state =>
+        let out: Vec<ProjectedRecord> = Vec.with_capacity(state.entries.len())
+        while state.entries.pop_front() is .Some(entry) { out.push(move entry.projected) }
+        state.bytes = 0
+        move out
+    }
+}
+
+pub fn Memory.Buffer.clear(buffer: Memory.Buffer) {
+    std.sync.Shared.with_mutex<MemoryState, ()>(buffer.inner) { mut state =>
+        state.entries.clear()
+        state.bytes = 0
+    }
+}
+
+pub fn Memory.Buffer.close(move buffer: Memory.Buffer) {
+    let Memory.Buffer { inner } = move buffer
+    std.sync.Shared.release_mutex<MemoryState>(move inner)
+}
+
+priv fn memory_record_bytes(projected: ProjectedRecord) -> u64 {
+    let record = projected.record
+    let bytes = std.mem.size_of<MemoryEntry>()
+    bytes = std.u64.saturating_add(bytes, record.target.len())
+    bytes = std.u64.saturating_add(bytes, record.msg.len())
+    for field in record.fields {
+        bytes = std.u64.saturating_add(bytes, std.mem.size_of<log.OwnedField>())
+        bytes = std.u64.saturating_add(bytes, field.key.len())
+        if field.value is .Str(text) { bytes = std.u64.saturating_add(bytes, text.len()) }
+    }
+    bytes
+}
+
+priv fn push_memory(buffer: Memory.Buffer, projected: ProjectedRecord) -> bool {
+    let bytes = memory_record_bytes(projected)
+    std.sync.Shared.with_mutex<MemoryState, bool>(buffer.inner) { mut state =>
+        if state.max_records == 0 || state.max_bytes == 0 {
+            state.disabled += 1
+            return false
+        }
+        if bytes > state.max_bytes {
+            state.oversized += 1
+            return false
+        }
+        while state.entries.len() == state.max_records || state.bytes > state.max_bytes - bytes {
+            let .Some(oldest) = state.entries.pop_front() else { return false }
+            state.bytes -= oldest.bytes
+            state.evicted += 1
+        }
+        state.entries.push_back(MemoryEntry { bytes, projected: projected.clone() })
+        state.bytes += bytes
+        true
+    }
+}
+
+/// Bind projected history to one destination and forward every other name to the host.
+pub layer Memory(name: str, buffer: Memory.Buffer): Output needs { Output } {
+    fn supports(sink: str) -> bool { sink == name || Output.supports(sink) }
+
+    fn write(sink: str, record: ProjectedRecord) -> bool {
+        if sink == name { return push_memory(buffer, record) }
+        Output.write(sink, record)
+    }
+}

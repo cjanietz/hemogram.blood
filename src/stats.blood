@@ -1,0 +1,52 @@
+namespace hemogram
+
+pub struct DestinationStats {
+    pub sink: str
+    pub attempts: u64 = 0
+    pub successes: u64 = 0
+    pub failures: u64 = 0
+}
+
+pub shareable service Stats {
+    fn failed_writes() -> u64
+    fn refused_spans() -> u64
+    fn snapshot() -> Vec<DestinationStats>
+}
+
+priv struct WriteStats {
+    destinations: Vec<DestinationStats>
+    failed: u64 = 0
+}
+
+priv fn bind_outputs(plan: Plan) -> std.sync.Mutex<WriteStats> needs { Output } fails { UnknownSink } {
+    let seen = Set.new<str>()
+    let destinations = Vec.new<DestinationStats>()
+    for route in plan.routes {
+        if !seen.insert(route.sink.clone()) { continue }
+        if !Output.supports(route.sink) { fail UnknownSink { name: route.sink.clone() } }
+        destinations.push(DestinationStats { sink: route.sink.clone() })
+    }
+    std.sync.Mutex.new(WriteStats { destinations: move destinations })
+}
+
+priv fn release_write_stats(move writes: std.sync.Mutex<WriteStats>) {
+    let _ = std.sync.Mutex.into_inner(move writes)
+}
+
+priv fn write_projected(writes: std.sync.Mutex<WriteStats>, sink: str, record: ProjectedRecord)
+    needs { Output } {
+    let accepted = Output.write(sink, record)
+    writes.with { mut state =>
+        for i in 0..state.destinations.len() {
+            if state.destinations[i].sink != sink { continue }
+            state.destinations[i].attempts += 1
+            if accepted {
+                state.destinations[i].successes += 1
+            } else {
+                state.destinations[i].failures += 1
+                state.failed += 1
+            }
+            break
+        }
+    }
+}

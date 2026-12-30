@@ -20,18 +20,11 @@ pub struct ProjectedRecord {
     pub span: Option<SpanMetadata> = .None
 }
 
-pub shareable service Stats {
-    fn failed_writes() -> u64
-    fn refused_spans() -> u64
-}
-
 pub struct UnknownSink { pub name: str }
 
-priv fn bind_outputs(plan: Plan) -> std.sync.Atomic<u64> needs { Output } fails { UnknownSink } {
-    for route in plan.routes {
-        if !Output.supports(route.sink) { fail UnknownSink { name: route.sink.clone() } }
-    }
-    std.sync.Atomic.new<u64>(0)
+/// Send a captured record through a new route policy without writing it back to its source sink.
+pub shareable service Replay {
+    fn send(record: ProjectedRecord, channel: str, captured_by: str)
 }
 
 priv const SPAN_IDENTITY: [str; 2] = ["request_id", "service"]
@@ -85,7 +78,7 @@ priv struct Delivery {
     span: Option<SpanMetadata> = .None
 }
 
-priv fn deliver(plan: Plan, failed: std.sync.Atomic<u64>, entry: Delivery,
+priv fn deliver(plan: Plan, writes: std.sync.Mutex<WriteStats>, entry: Delivery,
                 fields: [std.log.Field], inherited: [log.OwnedField] = [])
     needs { std.sys.Clock, Output } {
     let a = address(entry.target)
@@ -99,9 +92,7 @@ priv fn deliver(plan: Plan, failed: std.sync.Atomic<u64>, entry: Delivery,
             parent_id: entry.parent_id, msg: entry.msg.to_owned(), fields: project(route, fields, inherited),
             duration_ns: entry.duration_ns, status: entry.status
         }
-        if !Output.write(route.sink, ProjectedRecord { record: move record, span: entry.span }) {
-            let _ = failed.fetch_add(1, .Relaxed)
-        }
+        write_projected(writes, route.sink, ProjectedRecord { record: move record, span: entry.span })
     }
 }
 
@@ -109,24 +100,41 @@ priv fn release_span_tracker(move spans: std.sync.Mutex<log.SpanTracker>) {
     let _ = std.sync.Mutex.into_inner(move spans)
 }
 
+priv fn replay_projected(plan: Plan, writes: std.sync.Mutex<WriteStats>, saved: ProjectedRecord,
+                         channel: str, captured_by: str) needs { Output } {
+    if !valid_channel(channel) { return }
+    let address = Address { channel, source: saved.record.target }
+    for route in plan.routes {
+        if route.sink == captured_by || decide(route, address, saved.record.level) != .Send { continue }
+        let record = saved.record.clone()
+        record.fields = project(route, [], saved.record.fields)
+        write_projected(writes, route.sink, ProjectedRecord { record: move record, span: saved.span })
+    }
+}
+
 priv fn span_ids() -> log.SpanTracker.IdGenerator needs { std.sys.Clock } {
     log.SpanTracker.IdGenerator.seeded(std.sys.Clock.wall().ns.to_u64(), std.sys.Clock.now())
 }
 
 /// Terminal logging provider. It validates destination names before entering the body.
-pub layer Router(plan: Plan): std.Log, Stats needs { std.sys.Clock, Output } fails { UnknownSink } {
-    let failed: std.sync.Atomic<u64> = bind_outputs(plan)?
+pub layer Router(plan: Plan): std.Log, Stats, Replay needs { std.sys.Clock, Output } fails { UnknownSink } {
+    let writes: std.sync.Mutex<WriteStats> = bind_outputs(plan)?
+    defer release_write_stats(move writes)
     let refused: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     let spans: std.sync.Mutex<log.SpanTracker> = std.sync.Mutex.new(log.SpanTracker.new())
     defer release_span_tracker(move spans)
     let ids: log.SpanTracker.IdGenerator = span_ids()
 
-    fn failed_writes() -> u64 { failed.load(.Relaxed) }
+    fn failed_writes() -> u64 { writes.with { mut state => state.failed } }
     fn refused_spans() -> u64 { refused.load(.Relaxed) }
+    fn snapshot() -> Vec<DestinationStats> { writes.with { mut state => state.destinations.clone() } }
+    fn send(record: ProjectedRecord, channel: str, captured_by: str) {
+        replay_projected(plan, writes, record, channel, captured_by)
+    }
     fn enabled(level: std.log.Level, target: str) -> bool { accepts(plan, level, target) }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
         let current = if ctx is .Some(_) { ctx } else { spans.with { mut tracker => tracker.current() } }
-        deliver(plan, failed, Delivery { level, target, msg, ctx: current }, fields)
+        deliver(plan, writes, Delivery { level, target, msg, ctx: current }, fields)
     }
 
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
@@ -146,7 +154,7 @@ pub layer Router(plan: Plan): std.Log, Stats needs { std.sys.Clock, Output } fai
             .Some(meta)
         }
         let .Some(meta) = started else { return .None }
-        deliver(plan, failed, Delivery {
+        deliver(plan, writes, Delivery {
             kind: .SpanBegin, level, target, msg: name, ctx: .Some(meta.ctx),
             parent_id: meta.parent_id, timestamp: .Some(wall)
         }, fields)
@@ -162,7 +170,7 @@ pub layer Router(plan: Plan): std.Log, Stats needs { std.sys.Clock, Output } fai
                 parent_is_remote: span.parent_is_remote, start_wall_ns: span.start_wall_ns,
                 start_monotonic_ns: span.start_ns
             }
-            deliver(plan, failed, Delivery {
+            deliver(plan, writes, Delivery {
                 kind: .SpanEnd, level: span.level, target: span.target, msg: span.name, ctx: .Some(span.ctx),
                 parent_id: span.parent_id, duration_ns, status, span: .Some(metadata)
             }, fields, span.fields)

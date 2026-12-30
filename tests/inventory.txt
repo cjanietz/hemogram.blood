@@ -1,8 +1,12 @@
 hemogram.a rejected write leaves later routes clean
 hemogram.access records retain only selected request summary fields
 hemogram.addresses decode a single header and preserve literal targets
+hemogram.bounded memory retains projected records in FIFO order
+hemogram.byte budget rejects oversize records without erasing retained history
+hemogram.concurrent output statistics reconcile without target labels
 hemogram.explanations guards and delivery agree without evaluating disabled fields
 hemogram.explicit parents and remote origin survive job handoff and scoped errors
+hemogram.failed operation replays stricter history once without recapture
 hemogram.hemogram package version
 hemogram.logger derivation is immutable and preserves all five levels
 hemogram.logger null provider disables all levels

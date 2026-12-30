@@ -1,0 +1,170 @@
+namespace hemogram
+
+test "bounded memory retains projected records in FIFO order" {
+    let history = Memory.Buffer.new(2, 4096)
+    defer history.close()
+    let plan = Plan.new([Route { sink: "history", keep: ["allowed"] }])?
+    provide { std.sys.Clock.Test, RecordOutput("", false), Memory("history", history), Router(plan) } {
+        let source = logger("shop")
+        source.info("a")
+        source.info("b", [.Str("allowed", "keep"), .Str("private", "private sentinel")])
+        source.info("c")
+        assert Stats.failed_writes() == 0
+    }
+    for _ in 0u64..2u64 {
+        let records = history.snapshot()
+        assert records.len() == 2 && records[0].record.msg == "b" && records[1].record.msg == "c"
+        assert records[0].record.fields.len() == 2 && records[0].record.fields[1].key == "allowed"
+    }
+    let stats = history.stats()
+    assert stats.evicted == 1 && stats.retained_records == 2 && stats.retained_bytes <= 4096
+    let records = history.drain()
+    assert records.len() == 2 && records[0].record.msg == "b" && records[1].record.msg == "c"
+    assert history.snapshot().is_empty() && history.stats().evicted == 1 && history.stats().retained_bytes == 0
+    provide { std.sys.Clock.Test, RecordOutput("", false), Memory("history", history), Router(plan) } {
+        logger("shop").info("refill")
+    }
+    assert history.stats().retained_records == 1
+    history.clear()
+    assert history.stats().retained_records == 0 && history.stats().retained_bytes == 0 && history.stats().evicted == 1
+}
+
+test "byte budget rejects oversize records without erasing retained history" {
+    let plan = Plan.new([Route { sink: "history" }])?
+    let baseline = Memory.Buffer.new(1, 4096)
+    defer baseline.close()
+    provide { std.sys.Clock.Test, RecordOutput("", false), Memory("history", baseline), Router(plan) } {
+        logger("shop").info("a")
+    }
+    let budget = baseline.stats().retained_bytes
+    assert budget > 0
+    let history = Memory.Buffer.new(3, budget)
+    defer history.close()
+    provide { std.sys.Clock.Test, RecordOutput("", false), Memory("history", history), Router(plan) } {
+        let source = logger("shop")
+        source.info("a")
+        source.info("b")
+        source.info("larger than the budget")
+        assert Stats.failed_writes() == 1
+    }
+    let records = history.snapshot()
+    assert records.len() == 1 && records[0].record.msg == "b"
+    let stats = history.stats()
+    assert stats.retained_bytes == budget && stats.evicted == 1 && stats.oversized == 1 && stats.disabled == 0
+
+    for (count, bytes) in [(0u64, budget), (3u64, 0u64)] {
+        let disabled = Memory.Buffer.new(count, bytes)
+        defer disabled.close()
+        provide { std.sys.Clock.Test, RecordOutput("", false), Memory("history", disabled), Router(plan) } {
+            logger("shop").info("a")
+            assert Stats.failed_writes() == 1
+        }
+        let loss = disabled.stats()
+        assert loss.retained_records == 0 && loss.retained_bytes == 0 && loss.disabled == 1
+        assert loss.oversized == 0 && loss.evicted == 0
+    }
+}
+
+priv fn emit_many(leader: u64) needs { std.Log, Stats } {
+    for item in 0u64..16u64 {
+        let label = "$leader.$item"
+        logger("shop.$label").info("work", [.Str("request_id", label)])
+        let snapshot = Stats.snapshot()
+        assert snapshot.len() == 4
+        for sink in snapshot { assert sink.attempts == sink.successes + sink.failures }
+    }
+}
+
+test "concurrent output statistics reconcile without target labels" {
+    let history = Memory.Buffer.new(2, 4096)
+    defer history.close()
+    let plan = Plan.new([
+        Route { sink: "delivered" }, Route { sink: "failed" },
+        Route { sink: "filtered", filter: log.Filter.Spec.level(.Error) },
+        Route { sink: "history", keep: ["request_id"] },
+        Route { channel: "audit", sink: "delivered" }
+    ])?
+    let stats = provide { std.tasks.PoolTasks, std.sys.Clock.Test, RecordOutput("failed", false), Memory("history", history), Router(plan) } {
+        let _ = all { emit_many(1), emit_many(2), emit_many(3) }
+        assert Stats.failed_writes() == 48
+        assert RecordedAttempts.snapshot().len() == 96
+        Stats.snapshot()
+    }
+    assert stats.len() == 4
+    assert stats[0].sink == "delivered" && stats[0].attempts == 48 && stats[0].successes == 48
+    assert stats[1].sink == "failed" && stats[1].attempts == 48 && stats[1].failures == 48
+    assert stats[2].sink == "filtered" && stats[2].attempts == 0
+    assert stats[3].sink == "history" && stats[3].attempts == 48 && stats[3].successes == 48
+    let retained = history.stats()
+    assert retained.retained_records == 2 && retained.evicted == 46
+    assert retained.oversized == 0 && retained.disabled == 0
+}
+
+priv fn capture_operation(buffer: Memory.Buffer, capture: str, id: str, failed: bool,
+                          pending: std.sync.Latch) -> u64 needs { std.Log, Replay, std.sys.Clock.TestControl } {
+    provide { log.With([log.OwnedField.str("request_id", id)]) } {
+        let source = logger("shop").on(capture)
+        for step in 1u64..4u64 {
+            source.info("step $step", [.Uint("step", step), .Str("local", "only in capture"), .Str("private", "excluded")])
+        }
+        pending.count_down()
+        assert pending.wait_timeout(std.time.seconds(5))
+        let loss = buffer.stats().evicted
+        if failed {
+            std.sys.Clock.Test.advance(std.time.nanos(17))
+            for record in buffer.drain() {
+                assert record.record.fields.len() == 4 && record.record.fields[3].key == "local"
+                Replay.send(record, "diagnostics", capture)
+            }
+        } else {
+            buffer.clear()
+        }
+        loss
+    }
+}
+
+test "failed operation replays stricter history once without recapture" {
+    for diagnostics_enabled in [true, false] {
+        let succeeded = Memory.Buffer.new(3, 4096)
+        defer succeeded.close()
+        let failed = Memory.Buffer.new(2, 4096)
+        defer failed.close()
+        let filter = log.Filter.Spec.level(if diagnostics_enabled { .Info } else { .Error })
+        let plan = Plan.new([
+            Route { sink: "success", channel: "success", keep: ["request_id", "step", "local"] },
+            Route { sink: "failure", channel: "failure", keep: ["request_id", "step", "local"] },
+            Route { sink: "diagnostics", channel: "diagnostics", filter, keep: ["request_id", "step"] },
+            Route { sink: "failure", channel: "diagnostics" }
+        ])?
+        let pending = std.sync.Latch.new(2)
+        let (original_wall, attempts) = provide {
+            std.tasks.PoolTasks, std.sys.Clock.Test, RecordOutput("", false),
+            Memory("success", succeeded), Memory("failure", failed), Router(plan)
+        } {
+            let original_wall = std.sys.Clock.wall().ns
+            let (success_loss, failure_loss) = all {
+                capture_operation(succeeded, "success", "s1", false, pending),
+                capture_operation(failed, "failure", "f1", true, pending)
+            }
+            assert success_loss == 0 && failure_loss == 1
+            assert Stats.snapshot()[1].attempts == 3
+            assert std.sys.Clock.wall().ns > original_wall
+            (original_wall, RecordedAttempts.snapshot())
+        }
+        assert succeeded.stats().retained_records == 0 && failed.stats().retained_records == 0
+        assert succeeded.stats().retained_bytes == 0 && failed.stats().retained_bytes == 0 && failed.stats().evicted == 1
+        if diagnostics_enabled {
+            assert attempts.len() == 2
+            assert attempts[0].record.msg == "step 2" && attempts[1].record.msg == "step 3"
+            for attempt in attempts {
+                let fields = attempt.record.fields
+                assert attempt.sink == "diagnostics" && fields.len() == 3
+                assert attempt.record.ts_ns == original_wall
+                assert fields[0].value is .Str(channel) && channel == "diagnostics"
+                assert fields[1].value is .Str(request) && request == "f1" && fields[2].key == "step"
+            }
+        } else {
+            assert attempts.is_empty()
+        }
+    }
+}
