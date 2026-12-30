@@ -62,3 +62,8 @@ pub fn Logger.warn(l: Logger, msg: str, fields: [std.log.Field] = EMPTY) needs {
 pub fn Logger.error(l: Logger, msg: str, fields: [std.log.Field] = EMPTY) needs { std.Log } {
     std.Log.log(.Error, l.target, msg, fields)
 }
+
+/// Open an info-level native span under this logger's namespace and channel.
+pub fn Logger.span(l: Logger, name: str, fields: [std.log.Field] = EMPTY) -> std.log.Span needs { std.Log } {
+    std.Log.span_at(.Info, l.target, .None, name, fields)
+}

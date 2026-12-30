@@ -3,6 +3,7 @@ namespace hemogram
 priv struct Attempt {
     sink: str
     record: log.OwnedRecord
+    span: Option<SpanMetadata>
     accepted: bool
 }
 
@@ -23,7 +24,9 @@ priv layer RecordOutput(fail_sink: str, advance_clock: bool): Output, RecordedAt
 
     fn write(sink: str, projected: ProjectedRecord) -> bool {
         let accepted = sink != fail_sink
-        records.with { mut entries => entries.push(Attempt { sink: sink.clone(), record: projected.record.clone(), accepted }) }
+        records.with { mut entries =>
+            entries.push(Attempt { sink: sink.clone(), record: projected.record.clone(), span: projected.span, accepted })
+        }
         if advance_clock { std.sys.Clock.Test.advance(std.time.nanos(17)) }
         accepted
     }
@@ -98,15 +101,12 @@ test "unknown outputs fail before the application body" {
     }
 }
 
-test "a rejected write leaves later routes clean and spans inactive" {
+test "a rejected write leaves later routes clean" {
     let plan = Plan.new([
         Route { sink: "failing", keep: ["private"] }, Route { sink: "clean" },
         Route { sink: "filtered", filter: log.Filter.Spec.level(.Error) }
     ])?
     let (result, attempts) = provide { std.sys.Clock.Test, RecordOutput("failing", false), Router(plan) } {
-        let span = std.Log.span("inactive")
-        assert !span.is_active()
-        span.end()
         logger("shop").info("event", [.Str("private", "approved for first sink")])
         assert Stats.failed_writes() == 1
         (42u64, RecordedAttempts.snapshot())

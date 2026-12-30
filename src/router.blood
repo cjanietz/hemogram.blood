@@ -6,11 +6,23 @@ pub shareable service Output {
     fn write(sink: str, record: ProjectedRecord) -> bool
 }
 
-/// An owned event snapshot provided to a synchronous destination by read borrow.
-pub struct ProjectedRecord { pub record: log.OwnedRecord }
+/// Additional metadata retained from an opening span through its completion.
+@derive(Copy)
+pub struct SpanMetadata {
+    pub parent_is_remote: bool
+    pub start_wall_ns: i64
+    pub start_monotonic_ns: u64
+}
+
+/// An owned snapshot provided to a synchronous destination by read borrow.
+pub struct ProjectedRecord {
+    pub record: log.OwnedRecord
+    pub span: Option<SpanMetadata> = .None
+}
 
 pub shareable service Stats {
     fn failed_writes() -> u64
+    fn refused_spans() -> u64
 }
 
 pub struct UnknownSink { pub name: str }
@@ -22,8 +34,13 @@ priv fn bind_outputs(plan: Plan) -> std.sync.Atomic<u64> needs { Output } fails 
     std.sync.Atomic.new<u64>(0)
 }
 
-priv fn property(key: str, fields: [std.log.Field]) -> Option<log.OwnedField> {
-    let first_wins = key == "service" || key == "request_id"
+priv const SPAN_IDENTITY: [str; 2] = ["request_id", "service"]
+
+priv fn property(key: str, fields: [std.log.Field], inherited: [log.OwnedField] = []) -> Option<log.OwnedField> {
+    for field in inherited {
+        if field.key == key { return .Some(field.clone()) }
+    }
+    let first_wins = std.slice.any(SPAN_IDENTITY, { name => name == key })
     let selected: Option<std.log.Field> = .None
     for field in fields {
         if field.key() != key { continue }
@@ -34,45 +51,121 @@ priv fn property(key: str, fields: [std.log.Field]) -> Option<log.OwnedField> {
     .Some(log.OwnedField.from_field(field))
 }
 
-priv fn project(route: Route, fields: [std.log.Field]) -> Vec<log.OwnedField> {
+priv fn project(route: Route, fields: [std.log.Field], inherited: [log.OwnedField]) -> Vec<log.OwnedField> {
     let out: Vec<log.OwnedField> = [log.OwnedField.str("channel", route.channel)]
     for key in route.keep {
-        if property(key, fields) is .Some(field) { out.push(move field) }
+        if property(key, fields, inherited) is .Some(field) { out.push(move field) }
     }
     move out
 }
 
-priv fn deliver_event(plan: Plan, failed: std.sync.Atomic<u64>, level: std.log.Level,
-                      target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field])
-    needs { std.sys.Clock, Output } {
+priv fn opening_identity(plan: Plan, target: str, level: std.log.Level, fields: [std.log.Field]) -> Vec<log.OwnedField> {
     let a = address(target)
-    let timestamp: Option<i64> = .None
+    let out = Vec.new<log.OwnedField>()
+    for key in SPAN_IDENTITY {
+        for route in plan.routes {
+            if decide(route, a, level) != .Send || !route.keep.contains(key) { continue }
+            if property(key, fields) is .Some(field) { out.push(move field) }
+            break
+        }
+    }
+    move out
+}
+
+priv struct Delivery {
+    kind: log.Record.Kind = .Event
+    level: std.log.Level
+    target: view str
+    msg: view str
+    ctx: Option<std.log.SpanContext>
+    parent_id: Option<std.log.SpanId> = .None
+    timestamp: Option<i64> = .None
+    duration_ns: u64 = 0
+    status: std.log.SpanStatus = .Unset
+    span: Option<SpanMetadata> = .None
+}
+
+priv fn deliver(plan: Plan, failed: std.sync.Atomic<u64>, entry: Delivery,
+                fields: [std.log.Field], inherited: [log.OwnedField] = [])
+    needs { std.sys.Clock, Output } {
+    let a = address(entry.target)
+    let timestamp = entry.timestamp
     for route in plan.routes {
-        if decide(route, a, level) != .Send { continue }
+        if decide(route, a, entry.level) != .Send { continue }
         let ts_ns = timestamp ?? std.sys.Clock.wall().ns
         timestamp = .Some(ts_ns)
         let record = log.OwnedRecord {
-            kind: .Event, level, target: a.source.to_owned(), ts_ns, ctx, parent_id: .None,
-            msg: msg.clone(), fields: project(route, fields), duration_ns: 0, status: .Unset
+            kind: entry.kind, level: entry.level, target: a.source.to_owned(), ts_ns, ctx: entry.ctx,
+            parent_id: entry.parent_id, msg: entry.msg.to_owned(), fields: project(route, fields, inherited),
+            duration_ns: entry.duration_ns, status: entry.status
         }
-        if !Output.write(route.sink, ProjectedRecord { record: move record }) {
+        if !Output.write(route.sink, ProjectedRecord { record: move record, span: entry.span }) {
             let _ = failed.fetch_add(1, .Relaxed)
         }
     }
 }
 
+priv fn release_span_tracker(move spans: std.sync.Mutex<log.SpanTracker>) {
+    let _ = std.sync.Mutex.into_inner(move spans)
+}
+
+priv fn span_ids() -> log.SpanTracker.IdGenerator needs { std.sys.Clock } {
+    log.SpanTracker.IdGenerator.seeded(std.sys.Clock.wall().ns.to_u64(), std.sys.Clock.now())
+}
+
 /// Terminal logging provider. It validates destination names before entering the body.
 pub layer Router(plan: Plan): std.Log, Stats needs { std.sys.Clock, Output } fails { UnknownSink } {
     let failed: std.sync.Atomic<u64> = bind_outputs(plan)?
+    let refused: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let spans: std.sync.Mutex<log.SpanTracker> = std.sync.Mutex.new(log.SpanTracker.new())
+    defer release_span_tracker(move spans)
+    let ids: log.SpanTracker.IdGenerator = span_ids()
 
     fn failed_writes() -> u64 { failed.load(.Relaxed) }
+    fn refused_spans() -> u64 { refused.load(.Relaxed) }
     fn enabled(level: std.log.Level, target: str) -> bool { accepts(plan, level, target) }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        deliver_event(plan, failed, level, target, ctx, msg, fields)
+        let current = if ctx is .Some(_) { ctx } else { spans.with { mut tracker => tracker.current() } }
+        deliver(plan, failed, Delivery { level, target, msg, ctx: current }, fields)
     }
-    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>,
-                  _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
-    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
-        let _ = std.log.SpanOpen.into_parts(move open)
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
+                  name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        if !accepts(plan, level, target) { return .None }
+        let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall().ns
+        let started: Option<log.SpanTracker.Meta> = spans.with { mut tracker =>
+            if tracker.is_full() {
+                let _ = refused.fetch_add(1, .Relaxed)
+                return .None
+            }
+            let .Ready(resolved) = tracker.preflight(true, parent) else { return .None }
+            let (meta, _) = ids.resolve(resolved, .None, now)
+            let identity = opening_identity(plan, target, level, fields)
+            if !tracker.begin_emitted(meta, level, target, name, false, wall, move identity) { return .None }
+            .Some(meta)
+        }
+        let .Some(meta) = started else { return .None }
+        deliver(plan, failed, Delivery {
+            kind: .SpanBegin, level, target, msg: name, ctx: .Some(meta.ctx),
+            parent_id: meta.parent_id, timestamp: .Some(wall)
+        }, fields)
+        .Some(meta.to_open())
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let meta = log.SpanTracker.Meta.from_open(move open)
+        let (active, _) = spans.with { mut tracker => tracker.leave_emitted(meta.ctx) }
+        if active is .Some(span) {
+            let duration_ns = std.u64.saturating_sub(std.sys.Clock.now(), span.start_ns)
+            let metadata = SpanMetadata {
+                parent_is_remote: span.parent_is_remote, start_wall_ns: span.start_wall_ns,
+                start_monotonic_ns: span.start_ns
+            }
+            deliver(plan, failed, Delivery {
+                kind: .SpanEnd, level: span.level, target: span.target, msg: span.name, ctx: .Some(span.ctx),
+                parent_id: span.parent_id, duration_ns, status, span: .Some(metadata)
+            }, fields, span.fields)
+        }
     }
 }

@@ -19,6 +19,7 @@ In a Blood workspace, add Hemogram as a member with `package.blood` and `src/`. 
 ## Project resources
 
 - [Loggers and route plans](guides/routing.md)
+- [Spans and correlation](guides/spans.md)
 - [Developing Hemogram](guides/development.md)
 - [Contributing](CONTRIBUTING.md) and [reporting security issues](SECURITY.md)
 - [Changelog](CHANGELOG.md)

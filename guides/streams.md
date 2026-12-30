@@ -34,4 +34,6 @@ This command leaves both JSON records on stdout and hides the console payment. U
 
 Every line is one JSON object. `ts` uses RFC 3339, `level` gives the level name, `kind` gives the event kind, and `msg` contains the original message. `target` is omitted when empty. `fields.channel` contains the trusted channel and the remaining `fields` entries are the route's allowed values. Integer literals preserve their full signed or unsigned precision on the wire. Finite floats remain numeric, NaN and infinities become `null`, and Booleans remain `true` or `false`. Consumers that need the full integer range should use a parser with exact 64-bit integer support.
 
+Correlated records include `trace_id` and `span_id`. A span lifecycle record includes `parent_id` when available. Completed spans also include `duration_ns` and `status`. [Span guide](spans.md)
+
 Each destination serializes complete writes. A full nonblocking pipe or closed pipe can refuse a delivery. Hemogram continues with healthy destinations, and the payment example exits with status `1` when `Stats.failed_writes()` is nonzero.

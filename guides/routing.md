@@ -40,6 +40,6 @@ Provide a shareable `hemogram.Output` before `hemogram.Router(plan)`. Its `suppo
 
 The ordered fields begin with the router's `channel`. Present allowlisted keys follow in the configured order. Scoped `log.With` properties preserve the first `service` and `request_id`. Other allowed keys keep their last values. The timestamp, message, target, level, and explicit span context are shared by all routed views. Keep sensitive data out of messages and targets because those are included in every matching view.
 
-Return `false` when a synchronous write fails. The router adds one to `hemogram.Stats.failed_writes()` and continues to later destinations. Report output failures outside the same logging chain. The router currently returns inactive span handles. Explicit context attached to an event remains available to outputs.
+Return `false` when a synchronous write fails. The router adds one to `hemogram.Stats.failed_writes()` and continues to later destinations. Report output failures outside the same logging chain. See the [span guide](spans.md) for native context and completed-span metadata.
 
 For an access summary, choose a separate channel and allow only the request ID, method, route template, response status, and duration. Emit the summary and application event in the same trusted request scope. The [access test](../src/router_tests.blood) exercises this pattern with a synthetic request.

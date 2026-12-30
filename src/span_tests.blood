@@ -1,0 +1,171 @@
+namespace hemogram
+
+priv shareable service WallTest {
+    fn set_wall(ns: i64)
+}
+
+priv layer AdjustableWall: std.sys.Clock, WallTest needs { std.sys.Clock } {
+    let time: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    fn set_wall(ns: i64) { time.store(ns, .Relaxed) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: time.load(.Relaxed) } }
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+test "nested spans use monotonic duration and restore the outer context" {
+    let plan = Plan.new([Route { sink: "capture" }])?
+    let records = provide { std.sys.Clock.Test, AdjustableWall, RecordOutput("", false), Router(plan) } {
+        WallTest.set_wall(190)
+        let out = logger("shop.payment")
+        let outer = out.span("checkout")
+        WallTest.set_wall(200)
+        let inner = out.child("card").span("verify")
+        out.info("during")
+        std.sys.Clock.Test.advance(std.time.nanos(17))
+        WallTest.set_wall(100)
+        inner.end_with(.Ok, [])
+        out.info("after inner")
+        outer.end()
+        out.info("after outer")
+        RecordedAttempts.snapshot()
+    }
+    assert records.len() == 7
+    let begin = records[0].record
+    let inner = records[1].record
+    let during = records[2].record
+    let close = records[3].record
+    let after = records[4].record
+    let end = records[5].record
+    assert begin.kind == .SpanBegin && inner.kind == .SpanBegin && during.kind == .Event
+    assert close.kind == .SpanEnd && close.duration_ns == 17 && close.status == .Ok
+    assert after.kind == .Event && end.kind == .SpanEnd
+    assert begin.ctx is .Some(root) && inner.ctx is .Some(child) && root.trace_id == child.trace_id
+        && root.span_id != child.span_id && inner.parent_id == .Some(root.span_id)
+    assert during.ctx == inner.ctx && close.ctx == inner.ctx
+    assert after.ctx == begin.ctx && end.ctx == begin.ctx && records[6].record.ctx is .None
+    assert inner.ts_ns == 200 && close.ts_ns == 100
+    assert records[3].span is .Some(metadata) && metadata.start_wall_ns == 200 && !metadata.parent_is_remote
+}
+
+test "span close independently preserves each routes opening identity" {
+    let plan = Plan.new([
+        Route { sink: "request", keep: ["request_id"] },
+        Route { sink: "service", keep: ["service", "duration"] },
+        Route { sink: "filtered", filter: log.Filter.Spec.level(.Error), keep: ["private"] }
+    ])?
+    let attempts = provide { std.sys.Clock.Test, RecordOutput("", false), Router(plan) } {
+        provide { log.With(log.own_fields([.Str("request_id", "r1"), .Str("service", "shop")])) } {
+            let span = logger("shop.payment").span("capture", [.Str("private", "private sentinel")])
+            span.end_with(.Ok, [.Str("request_id", "spoof"), .Str("service", "spoof"), .Uint("duration", 15)])
+        }
+        RecordedAttempts.snapshot()
+    }
+    assert attempts.len() == 4
+    assert attempts[0].record.kind == .SpanBegin && attempts[1].record.kind == .SpanBegin
+    assert attempts[2].record.kind == .SpanEnd && attempts[3].record.kind == .SpanEnd
+    assert attempts[0].sink == "request" && attempts[1].sink == "service"
+    assert attempts[0].record.fields.len() == 2 && attempts[1].record.fields.len() == 2
+    let request = attempts[2].record
+    let service = attempts[3].record
+    assert request.target == "shop.payment" && service.target == request.target
+    assert request.level == .Info && service.level == request.level
+    assert request.fields.len() == 2 && service.fields.len() == 3
+    assert request.fields[1].key == "request_id" && request.fields[1].value is .Str(id) && id == "r1"
+    assert service.fields[1].key == "service" && service.fields[1].value is .Str(name) && name == "shop"
+    assert service.fields[2].key == "duration" && service.fields[2].value is .Uint(15)
+}
+
+priv fn close_child(name: str, parent: Option<std.log.SpanContext>) needs { std.Log } {
+    let span = std.Log.span_at(.Info, "shop", parent, name)
+    span.end_with(.Ok, [])
+}
+
+priv fn closed_attempt(attempts: [Attempt], name: str) -> Option<Attempt> {
+    for attempt in attempts {
+        if attempt.record.kind == .SpanEnd && attempt.record.msg == name { return .Some(attempt.clone()) }
+    }
+    .None
+}
+
+test "explicit parents and remote origin survive job handoff and scoped errors" {
+    let trace = std.log.TraceId.from_hex("102030405060708090a0b0c0d0e0f001")
+    let span_id = std.log.SpanId.from_hex("1020304050607080")
+    let (.Some(trace_id), .Some(parent_id)) = (trace, span_id) else { assert false; return }
+    let remote = std.log.SpanContext { trace_id, span_id: parent_id, flags: 1, is_remote: true }
+    let plan = Plan.new([Route { sink: "capture" }])?
+    let result = provide { std.tasks.PoolTasks, std.sys.Clock.Test, AdjustableWall, RecordOutput("", false), Router(plan) } {
+        WallTest.set_wall(90)
+        let parent = std.Log.span_at(.Info, "shop", .Some(remote), "remotely parented")
+        let parent_ctx = parent.context()
+        WallTest.set_wall(100)
+        let _ = all { close_child("linked", parent_ctx), close_child("unrelated", .None) }
+        std.Log.log(.Info, "shop", "explicit", [], .Some(remote))
+        let failed: Result<u64, RequestFailure> = try std.Log.with_span("failed") { => fail RequestFailure.Rejected }
+        assert failed is .Err(.Rejected)
+        parent.end()
+        (parent_ctx, RecordedAttempts.snapshot())
+    }
+    let (parent, records) = result
+    assert records.len() == 9
+    assert records[0].record.ctx == parent && records[0].record.parent_id == .Some(remote.span_id)
+    assert records[5].record.msg == "explicit" && records[5].record.ctx == .Some(remote)
+    assert parent is .Some(ctx) && ctx.trace_id == remote.trace_id && ctx.flags == remote.flags
+    let .Some(linked) = closed_attempt(records, "linked") else { assert false; return }
+    let .Some(unrelated) = closed_attempt(records, "unrelated") else { assert false; return }
+    let .Some(failed) = closed_attempt(records, "failed") else { assert false; return }
+    let .Some(root) = closed_attempt(records, "remotely parented") else { assert false; return }
+    assert parent is .Some(ctx) && linked.record.parent_id == .Some(ctx.span_id)
+    assert linked.record.ctx is .Some(ctx) && ctx.trace_id == remote.trace_id
+    assert unrelated.record.parent_id is .None && unrelated.record.ctx is .Some(ctx) && ctx.trace_id != remote.trace_id
+    assert failed.record.status == .Error
+    assert root.record.parent_id == .Some(remote.span_id) && root.record.ctx == parent
+    assert root.span is .Some(metadata) && metadata.parent_is_remote && metadata.start_wall_ns == 90
+}
+
+test "span capacity rejects only excess work and recovers after close" {
+    let plan = Plan.new([Route { sink: "capture" }])?
+    let attempts = provide { std.sys.Clock.Test, RecordOutput("", false), Router(plan) } {
+        let disabled = std.Log.span_at(.Debug, "shop", .None, "filtered")
+        assert !disabled.is_active() && Stats.refused_spans() == 0
+        disabled.end()
+        assert RecordedAttempts.snapshot().is_empty()
+
+        let handles = Vec.new_linear<std.log.SpanOpen>()
+        for i in 0u64..1024u64 {
+            let opened = std.Log.begin_span(.Info, "shop", .None, "active $i", [])
+            match opened {
+                .Some(open) => handles.push_linear(move open),
+                .None => assert false
+            }
+        }
+        assert handles.len() == 1024 && Stats.refused_spans() == 0
+        let refused = logger("shop").span("excess")
+        assert !refused.is_active() && Stats.refused_spans() == 1
+        refused.end()
+
+        let .Ok(first) = try handles.pop_linear() else {
+            handles.drain_with() { move open => std.Log.end_span(move open, .Error, []) }
+            assert false
+            return
+        }
+        std.Log.end_span(move first, .Ok, [])
+        let replacement = logger("shop").span("replacement")
+        assert replacement.is_active()
+        replacement.end()
+        handles.drain_with() { move open => std.Log.end_span(move open, .Ok, []) }
+        logger("shop").info("idle")
+        assert Stats.refused_spans() == 1 && Stats.failed_writes() == 0
+        RecordedAttempts.snapshot()
+    }
+    assert attempts.len() == 2051
+    let active = Set.new<u64>()
+    for i in 0u64..2050u64 {
+        let record = attempts[i].record
+        let .Some(context) = record.ctx else { assert false; return }
+        let id = context.span_id.as_u64()
+        if record.kind == .SpanBegin { assert active.insert(id) }
+        else { assert record.kind == .SpanEnd && active.remove(id) }
+    }
+    assert active.is_empty() && attempts[2050].record.ctx is .None
+}
