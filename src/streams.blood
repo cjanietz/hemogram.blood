@@ -1,0 +1,54 @@
+namespace hemogram
+
+@derive(Copy, Eq)
+pub enum Color { Auto, Always, Never }
+
+/// Resolve the host's color policy once, before binding the output.
+pub fn use_color(color: Color) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    match color {
+        .Always => true,
+        .Never => false,
+        .Auto => std.sys.Stdio.is_tty(2) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+                 && (std.sys.Env.var("TERM") ?? "") != "dumb"
+    }
+}
+
+priv fn write_console(record: log.OwnedRecord, color: bool) -> bool needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.with_capacity(256)
+    log.push_text(mut line, record, color)
+    try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(line.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_json(record: log.OwnedRecord) -> bool needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.with_capacity(256)
+    log.push_jsonl(mut line, record)
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(line.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn release_stream_lock(move lock: std.sync.Mutex<()>) {
+    let _ = std.sync.Mutex.into_inner(move lock)
+}
+
+/// Human-readable `console` on stderr and `json` on stdout.
+pub layer Streams(color: bool): Output needs { std.sys.Stdio } {
+    let console: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    let json: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    defer release_stream_lock(move console)
+    defer release_stream_lock(move json)
+
+    fn supports(sink: str) -> bool { sink == "console" || sink == "json" }
+
+    fn write(sink: str, record: ProjectedRecord) -> bool {
+        match sink {
+            "console" => console.with { mut _guard => write_console(record.record, color) },
+            "json" => json.with { mut _guard => write_json(record.record) },
+            _ => false
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 ## Prepare the toolchain
 
-Use macOS arm64, Clang 16 or newer, Git, and a POSIX shell. Install the Xcode command line tools for the native compiler and SDK. The primary qualification uses [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and its bundled standard store.
+Use macOS arm64, Clang 16 or newer, Git, and a POSIX shell. Install the Xcode command line tools for the native compiler and SDK. The stream verifier also uses Python 3.9 or newer. The primary qualification uses [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and its bundled standard store.
 
 ```sh
 HEMOGRAM_TOOLS=$(mktemp -d "${TMPDIR:-/tmp}/hemogram-tools.XXXXXXXX")

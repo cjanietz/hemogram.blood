@@ -81,3 +81,13 @@ pub fn Plan.explain(plan: Plan, l: Logger, level: std.log.Level) -> Vec<Explanat
     }
     move out
 }
+
+/// Replace the filter for the selected destination using Blood's directive syntax.
+pub fn Plan.with_sink_filter(plan: Plan, sink: str, directives: str) -> Plan {
+    let routes = plan.routes.clone()
+    let filter = log.Filter.Spec.parse(directives)
+    for i in 0..routes.len() {
+        if routes[i].sink == sink { routes[i].filter = filter.clone() }
+    }
+    Plan { routes: move routes }
+}

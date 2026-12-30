@@ -2,21 +2,17 @@
 
 # Hemogram
 
-Structured logging and channel routing for Blood. The foundation package exposes `hemogram.version()` for checking an installation.
+Structured logging and channel routing for Blood. Send one event to a terminal and a JSON Lines pipeline with a separate field policy for each destination.
 
 ## Quickstart
 
-Use the [Blood 0.0.26 toolchain](guides/development.md#prepare-the-toolchain) and prepare the [locked dependency](guides/development.md#prepare-the-dependency). From this checkout or a public source export, run the independent example.
+Use the [Blood 0.0.26 toolchain](guides/development.md#prepare-the-toolchain) and prepare the [locked dependency](guides/development.md#prepare-the-dependency). From this checkout or a public source export, run the independent payment example.
 
 ```sh
-sh tests/consumer.sh
+sh tests/streams/run.sh --example both
 ```
 
-The [client](examples/basic.blood.example) imports Hemogram, compares `hemogram.version()` to `0.1.0`, and reports one passed test.
-
-```text
-ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
-```
+Stderr shows one payment line with the amount and currency. Stdout carries a typed payment record with the duration and a separate audit receipt record. See [the standalone client](examples/payment.blood.example) and [the stream guide](guides/streams.md) for individual output modes and expected records. Run `sh tests/consumer.sh` to check `hemogram.version()` in isolation.
 
 In a Blood workspace, add Hemogram as a member with `package.blood` and `src/`. Declare `Dep { name: "hemogram", caps: [.Clock, .Env, .Fs, .Stdio] }` in the client and grant the same four capabilities to the client package. Prepare the workspace lock with Blood 0.0.26 and confirm it resolves `log` to the revision in [Hemogram's lock](package.lock).
 

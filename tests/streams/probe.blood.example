@@ -1,0 +1,68 @@
+namespace stream_probe
+
+priv const UNUSUAL: str = "quoted \"\\\r\n\u{0}\u{1b}Grüße"
+
+fn sample() needs { std.Log } {
+    let levels: [std.log.Level; 5] = [.Trace, .Debug, .Info, .Warn, .Error]
+    for level in levels { std.Log.log(level, UNUSUAL, UNUSUAL, [.Str(UNUSUAL, UNUSUAL)]) }
+    std.Log.info("types", [
+        .Int("signed", std.i64.MIN), .Uint("unsigned", std.u64.MAX), .Float("finite", 0.125),
+        .Float("nan", std.f64.NAN), .Float("positive", std.f64.INFINITY),
+        .Float("negative", -std.f64.INFINITY), .Bool("settled", true)
+    ])
+}
+
+fn pressure() -> u8 needs { std.sys.Stdio, std.Log, hemogram.Stats } {
+    let out = hemogram.logger("shop")
+    out.info("both")
+    let first = hemogram.Stats.failed_writes()
+    out.debug("console only")
+    let second = hemogram.Stats.failed_writes()
+    out.on("audit").info("audit only")
+    let last = hemogram.Stats.failed_writes()
+    std.sys.Stdio.eprintln("failures=$first,$second,$last")
+    if first == 1 && second == 1 && last == 2 { 0u8 } else { 1u8 }
+}
+
+fn emit_work(worker: u64) needs { std.Log } {
+    let message = "$worker:${std.text.repeat("x", 8192)}"
+    for item in 0u64..16u64 {
+        hemogram.logger("workers").info(message, [.Uint("worker", worker), .Uint("item", item)])
+    }
+}
+
+fn concurrent() -> u8 needs { std.Log, std.tasks.Tasks, hemogram.Stats } {
+    let _ = all { emit_work(1), emit_work(2), emit_work(3), emit_work(4) }
+    if hemogram.Stats.failed_writes() == 0 { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock }
+    fails { hemogram.Error, hemogram.UnknownSink } {
+    let mode = std.sys.Env.arg(0) ?? "auto"
+    if mode == "pressure" {
+        let plan = hemogram.Plan.new([
+            hemogram.Route { sink: "console" }, hemogram.Route { sink: "json" },
+            hemogram.Route { channel: "audit", sink: "json" }
+        ])?.with_sink_filter("console", "debug")
+        return provide { hemogram.Streams(false), hemogram.Router(plan) } { pressure() }
+    }
+    if mode == "concurrent" {
+        let plan = hemogram.Plan.new([
+            hemogram.Route { sink: "console", keep: ["worker", "item"] },
+            hemogram.Route { sink: "json", keep: ["worker", "item"] }
+        ])?
+        return provide { std.tasks.PoolTasks, hemogram.Streams(false), hemogram.Router(plan) } { concurrent() }
+    }
+    let color: hemogram.Color = match mode {
+        "always" => .Always, "never" => .Never, _ => .Auto
+    }
+    let plan = hemogram.Plan.new([
+        hemogram.Route { sink: "console", keep: [UNUSUAL] },
+        hemogram.Route { sink: "json", keep: [UNUSUAL, "signed", "unsigned", "finite", "nan", "positive", "negative", "settled"] }
+    ])?.with_sink_filter("console", "trace").with_sink_filter("json", "trace")
+    let color_enabled = hemogram.use_color(color)
+    provide { std.sys.Clock.Fixed, hemogram.Streams(color_enabled), hemogram.Router(plan) } {
+        sample()
+        if hemogram.Stats.failed_writes() == 0 { 0u8 } else { 1u8 }
+    }
+}

@@ -1,0 +1,62 @@
+namespace payment
+
+@derive(Copy, Eq)
+priv enum Mode { Console, Json, Both, Explain, Data }
+
+priv fn record_payment() needs { std.Log } {
+    let payment = hemogram.logger("shop").child("payment")
+    payment.info("Payment captured", [
+        .Uint("amount_cents", 925), .Str("currency", "EUR"), .Uint("duration_ms", 41)
+    ])
+    payment.on("audit").info("Receipt issued", [.Str("receipt_id", "rc_51")])
+}
+
+priv fn payment_plan(mode: Mode) -> hemogram.Plan fails { hemogram.Error } {
+    let routes = Vec.new<hemogram.Route>()
+    if mode != .Json {
+        routes.push(hemogram.Route { sink: "console", keep: ["amount_cents", "currency"] })
+    }
+    if mode != .Console && mode != .Data {
+        routes.push(hemogram.Route { sink: "json", keep: ["amount_cents", "currency", "duration_ms"] })
+        routes.push(hemogram.Route { channel: "audit", sink: "json", keep: ["receipt_id"] })
+    }
+    hemogram.Plan.new(move routes)?.with_sink_filter("console", "info,shop.payment=debug")
+}
+
+priv fn print_explanations(plan: hemogram.Plan, level: std.log.Level) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let payment = hemogram.logger("shop.payment")
+    for source in [payment, payment.on("audit")] {
+        for result in plan.explain(source, level) {
+            let minimum = if result.minimum is .Some(min) { min.as_str() } else { "" }
+            let reason = match result.decision {
+                .Send => "send ($minimum+) [${std.text.join(result.keep, ", ")}]",
+                .BelowLevel => "below $minimum",
+                .OtherChannel => "other channel"
+            }
+            std.sys.Stdio.write_out("${result.channel} -> ${result.sink}: $reason\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { hemogram.Error, hemogram.UnknownSink, std.sys.IoError } {
+    let mode: Mode = match std.sys.Env.arg(0) ?? "both" {
+        "console" => .Console, "json" => .Json, "both" => .Both, "explain" => .Explain, "data" => .Data,
+        _ => { std.sys.Stdio.eprintln("Expected console, json, both, explain, or data"); return 2 }
+    }
+    let plan = payment_plan(mode)?
+    let directives = std.sys.Env.var("BLOOD_LOG")
+    let configured = if directives is .Some(value) { plan.with_sink_filter("console", value) } else { move plan }
+    if mode == .Explain {
+        let level: std.log.Level = if (std.sys.Env.arg(1) ?? "info") == "debug" { .Debug } else { .Info }
+        print_explanations(configured, level)?
+        return 0
+    }
+    let color = hemogram.use_color(.Auto)
+    let failures = provide { hemogram.Streams(color), hemogram.Router(configured) } {
+        record_payment()
+        hemogram.Stats.failed_writes()
+    }
+    if mode == .Data { std.sys.Stdio.write_out("payment-result=accepted\n")? }
+    if failures == 0 { 0u8 } else { 1u8 }
+}
