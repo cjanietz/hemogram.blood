@@ -34,7 +34,7 @@ sh tests/verify.sh --asan
 sh tests/verify.sh --ubsan
 ```
 
-The [logging boundary guide](logging-boundaries.md) records the verified compiler behavior and the separate compatibility probes.
+The [logging boundary guide](logging-boundaries.md) records the verified compiler behavior and the separate compatibility probes. The [conformance and performance guide](qualification.md) records the component matrix and release benchmarks.
 
 ## Checkout-local planning exclusions
 

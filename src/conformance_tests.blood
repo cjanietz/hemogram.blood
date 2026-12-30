@@ -1,0 +1,199 @@
+namespace hemogram
+
+priv const MODEL_LEVELS: [std.log.Level; 5] = [.Trace, .Debug, .Info, .Warn, .Error]
+priv const MODEL_SEEDS: [u64; 4] = [17, 907, 131071, 131327]
+priv const MODEL_SOURCES: [str; 10] = [
+    "shop", "shop.pay", "shop/pay", "shop:pay", "shop.pay.refund", "shopper", "Shop", "@shop/pay", "", "worker"
+]
+priv const MODEL_CHANNELS: [str; 3] = ["app", "audit", "access"]
+priv const MODEL_KEYS: [str; 5] = ["amount", "request_id", "service", "zone", "missing"]
+
+priv struct ModelRule { prefix: str, rank: u64 }
+
+priv struct ModelRoute {
+    sink: str
+    channel: str
+    floor: u64
+    rules: Vec<ModelRule>
+    keep: Vec<str>
+}
+
+priv fn pick(mut state: u64, choices: u64) -> u64 {
+    state = (state * 48271u64) % 2147483647u64
+    state % choices
+}
+
+priv fn generate_routes(mut state: u64) -> Vec<ModelRoute> {
+    let routes = Vec.new<ModelRoute>()
+    let count = 1u64 + pick(mut state, 8)
+    for i in 0u64..count {
+        let channel = MODEL_CHANNELS[pick(mut state, 3)]
+        let floor = pick(mut state, 5)
+        let rules = Vec.new<ModelRule>()
+        let rule_count = pick(mut state, 5)
+        for _ in 0u64..rule_count {
+            rules.push(ModelRule {
+                prefix: ["shop", "shop.pay", "worker", "shop"][pick(mut state, 4)].clone(),
+                rank: pick(mut state, 5)
+            })
+        }
+        let keep = Vec.new<str>()
+        let first = pick(mut state, 5)
+        let width = pick(mut state, 6)
+        for offset in 0u64..width { keep.push(MODEL_KEYS[(first + offset) % 5].clone()) }
+        routes.push(ModelRoute { sink: "sink-$i", channel: channel.clone(), floor, rules: move rules, keep: move keep })
+    }
+    move routes
+}
+
+priv fn actual_plan(routes: [ModelRoute]) -> Plan fails { Error } {
+    let out = Vec.new<Route>()
+    for route in routes {
+        let filter = log.Filter.Spec.level(MODEL_LEVELS[route.floor])
+        for rule in route.rules { filter = filter.with_rule(rule.prefix, MODEL_LEVELS[rule.rank]) }
+        out.push(Route { sink: route.sink.clone(), channel: route.channel.clone(), filter: move filter, keep: route.keep.clone() })
+    }
+    Plan.new(move out)?
+}
+
+priv fn model_decision(route: ModelRoute, target: str, channel: str, rank: u64) -> Decision {
+    if channel != route.channel { return .OtherChannel }
+    let floor = route.floor
+    let best = 0u64
+    for rule in route.rules {
+        let prefix = rule.prefix
+        let matched = target == prefix || target.starts_with("$prefix.") || target.starts_with("$prefix/")
+            || target.starts_with("$prefix:")
+        if matched && prefix.len() >= best {
+            best = prefix.len()
+            floor = rule.rank
+        }
+    }
+    if rank >= floor { .Send } else { .BelowLevel }
+}
+
+priv fn requested_fields(variant: u64) -> Vec<std.log.Field> {
+    let fields: Vec<std.log.Field> = [.Str("secret", "excluded-sentinel"), .Str("channel", "forged")]
+    if variant % 2 == 0 { fields.push(.Str("request_id", "event-first")) }
+    fields.push(.Str("amount", "first"))
+    if variant < 3 { fields.push(.Str("zone", "event-zone")) }
+    fields.push(.Str("request_id", "event-last"))
+    fields.push(.Str("amount", "last"))
+    move fields
+}
+
+priv fn model_value(key: str, depth: u64, variant: u64) -> Option<str> {
+    match key {
+        "amount" => .Some("last"),
+        "request_id" => .Some(if depth > 0 { "outer-request" } else if variant % 2 == 0 { "event-first" } else { "event-last" }),
+        "service" => if depth == 0 { .None } else { .Some("outer-service") },
+        "zone" => if variant < 3 { .Some("event-zone") } else if depth == 2 { .Some("inner-zone") } else if depth == 1 { .Some("outer-zone") } else { .None },
+        _ => .None
+    }
+}
+
+priv fn native_event(l: Logger, level: std.log.Level, msg: str, fields: [std.log.Field], depth: u64)
+    needs { std.Log } {
+    if depth == 0 {
+        std.Log.log(level, l.target, msg, fields)
+        return
+    }
+    provide { log.With(log.own_fields([
+        .Str("request_id", "outer-request"), .Str("service", "outer-service"), .Str("zone", "outer-zone")
+    ])) } {
+        if depth == 1 { std.Log.log(level, l.target, msg, fields) }
+        else {
+            provide { log.With(log.own_fields([
+                .Str("request_id", "inner-request"), .Str("service", "inner-service"), .Str("zone", "inner-zone")
+            ])) } {
+                std.Log.log(level, l.target, msg, fields)
+            }
+        }
+    }
+}
+
+priv fn model_run(plan: Plan, routes: [ModelRoute], seed: u64) needs { std.Log, RecordedAttempts, std.test.Asserts } {
+    let state = seed
+    let produced = 0u64
+    for step in 0u64..64u64 {
+        let target = MODEL_SOURCES[pick(mut state, 10)]
+        let channel = ["app", "audit", "access", "missing"][pick(mut state, 4)]
+        let rank = pick(mut state, 5)
+        let depth = pick(mut state, 3)
+        let variant = pick(mut state, 5)
+        let l = logger(target).on("audit").on(channel)
+        let level = MODEL_LEVELS[rank]
+        let expectation = Vec.new<u64>()
+        let explanations = plan.explain(l, level)
+        let label = "seed=$seed step=$step channel=$channel target=$target"
+        std.test.assert_msg(explanations.len() == routes.len, label)
+        for i in 0u64..routes.len {
+            let expected = model_decision(routes[i], target, channel, rank)
+            std.test.assert_msg(explanations[i].sink == routes[i].sink && explanations[i].decision == expected, label)
+            if expected == .Send {
+                std.test.assert_msg(explanations[i].keep == routes[i].keep, label)
+                expectation.push(i)
+            } else {
+                std.test.assert_msg(explanations[i].keep.is_empty(), label)
+            }
+        }
+        std.test.assert_msg(l.enabled(level) == !expectation.is_empty(), label)
+        let msg = "event-$step"
+        let fields = requested_fields(variant)
+        native_event(l, level, msg, fields.view_of(), depth)
+        let actual = RecordedAttempts.snapshot()
+        std.test.assert_msg(actual.len() == produced + expectation.len(), label)
+        for index in expectation {
+            let want = routes[index]
+            let got = actual[produced]
+            std.test.assert_msg(got.sink == want.sink && got.record.target == target && got.record.level == level, label)
+            std.test.assert_msg(got.record.msg == msg && got.record.ctx is .None, label)
+            let props = got.record.fields
+            std.test.assert_msg(props.len() > 0 && props[0].key == "channel" && props[0].value is .Str(value) && value == channel, label)
+            let next = 1u64
+            for key in want.keep {
+                if model_value(key, depth, variant) is .Some(expected) {
+                    std.test.assert_msg(next < props.len() && props[next].key == key, label)
+                    std.test.assert_msg(props[next].value is .Str(value) && value == expected, label)
+                    next += 1
+                }
+            }
+            std.test.assert_msg(next == props.len(), label)
+            produced += 1
+        }
+    }
+}
+
+test "model agrees on seeded decisions scopes and ordered views" {
+    for seed in MODEL_SEEDS {
+        let state = seed
+        let routes = generate_routes(mut state)
+        let plan = actual_plan(routes.view_of())?
+        provide { std.sys.Clock.Test, RecordOutput("", false), Router(plan) } {
+            model_run(plan, routes.view_of(), seed)
+        }
+    }
+}
+
+test "model minimal namespace boundary" {
+    let routes: Vec<ModelRoute> = [
+        ModelRoute { sink: "one", channel: "app", floor: 3, rules: [ModelRule { prefix: "shop", rank: 1 }], keep: [] }
+    ]
+    let plan = actual_plan(routes.view_of())?
+    provide { std.sys.Clock.Test, RecordOutput("", false), Router(plan) } {
+        assert model_decision(routes[0], "shopper", "app", 1) == .BelowLevel
+        std.test.assert_msg(!logger("shopper").enabled(.Debug), "namespace boundary shopper")
+        logger("shopper").debug("filtered")
+        assert RecordedAttempts.snapshot().is_empty()
+    }
+}
+
+test "model minimal private property" {
+    let plan = Plan.new([Route { sink: "one" }])?
+    provide { std.sys.Clock.Test, RecordOutput("", false), Router(plan) } {
+        logger("shop").info("forwarded", [.Str("secret", "excluded-sentinel")])
+        let actual = RecordedAttempts.snapshot()
+        assert actual.len() == 1
+        std.test.assert_msg(actual[0].record.fields.len() == 1 && actual[0].record.fields[0].key == "channel", "private property leaked")
+    }
+}

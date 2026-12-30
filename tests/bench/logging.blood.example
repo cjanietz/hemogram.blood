@@ -1,0 +1,258 @@
+namespace hemogram_bench
+
+@derive(Copy, Eq)
+priv enum Mode { Guard, Filter, Event, Text, Json, Span, Queue }
+
+@derive(Copy)
+priv struct Work {
+    mode: Mode
+    routed: bool
+    routes: u64
+    outputs: u64
+    steps: u64
+    callers: u64
+    bytes: u64
+}
+
+@derive(Copy)
+priv struct Sample {
+    elapsed: u64 = 0
+    admission: u64 = 0
+    records: u64 = 0
+    losses: u64 = 0
+}
+
+priv const TARGET: str = "bench.payment"
+priv const MESSAGE: str = "payment accepted"
+
+priv fn expected(work: Work) -> u64 {
+    match work.mode {
+        .Guard | .Filter => 0u64,
+        .Span => 2 * work.outputs * work.steps * work.callers,
+        _ => work.outputs * work.steps * work.callers
+    }
+}
+
+priv fn checked_record(record: log.OwnedRecord, work: Work, index: u64) -> bool {
+    if record.target != TARGET || record.msg != MESSAGE || record.level != .Info { return false }
+    if work.mode == .Span {
+        if record.ctx is .None { return false }
+        if index % 2 == 0 && record.kind != .SpanBegin { return false }
+        if index % 2 == 1 && (record.kind != .SpanEnd || record.status != .Ok) { return false }
+    } else if record.kind != .Event { return false }
+    if record.fields.is_empty() || record.fields[0].key != "channel" { return false }
+    if !(record.fields[0].value is .Str(channel) && channel == "app") { return false }
+    if work.bytes == 0 || (work.mode == .Span && index % 2 == 1) { return record.fields.len() == 1 }
+    record.fields.len() == 2 && record.fields[1].key == "value" && record.fields[1].value is .Str(value)
+        && value.len() == work.bytes && value == std.text.repeat("v", work.bytes)
+}
+
+priv fn send(work: Work, logger: hemogram.Logger, fields: [std.log.Field]) -> u64 needs { std.Log } {
+    let count = 0u64
+    let copies = if work.routed { 1u64 } else { work.outputs }
+    for _ in 0u64..work.steps {
+        match work.mode {
+            .Guard => {
+                let enabled = if work.routed { logger.enabled(.Debug) } else { std.Log.enabled(.Debug, TARGET) }
+                if std.bool.black_box(enabled) { count += 1 }
+            }
+            .Filter => {
+                if work.routed { logger.debug(MESSAGE, fields) }
+                else { std.Log.log(.Debug, TARGET, MESSAGE, fields) }
+            }
+            .Span => {
+                for _ in 0u64..copies {
+                    let span = std.Log.span_at(.Info, TARGET, .None, MESSAGE, fields)
+                    span.end_with(.Ok, [.Str("channel", "app")])
+                }
+            }
+            _ => {
+                for _ in 0u64..copies {
+                    if work.routed { logger.info(MESSAGE, fields) }
+                    else { std.Log.log(.Info, TARGET, MESSAGE, fields) }
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn emit(work: Work, value: str) -> u64 needs { std.Log, std.tasks.Tasks } {
+    let logger = hemogram.logger(TARGET)
+    let fields = Vec.new<std.log.Field>()
+    if work.routed { fields.push(.Str("excluded", "private-fixture")) }
+    else { fields.push(.Str("channel", "app")) }
+    if work.bytes > 0 { fields.push(.Str("value", value)) }
+    if work.callers == 1 { return send(work, logger, fields.view_of()) }
+    scope {
+        let first = fork { send(work, logger, fields.view_of()) }
+        let second = fork { send(work, logger, fields.view_of()) }
+        let third = fork { send(work, logger, fields.view_of()) }
+        let fourth = fork { send(work, logger, fields.view_of()) }
+        let a = first.join_ok()
+        let b = second.join_ok()
+        let c = third.join_ok()
+        let d = fourth.join_ok()
+        a + b + c + d
+    }
+}
+
+priv fn measure(work: Work, value: str) -> Sample needs { std.Log, std.tasks.Tasks } {
+    let started = std.perf.now_ns()
+    let rejected_guard = emit(work, value)
+    Sample { elapsed: std.perf.now_ns() - started, losses: rejected_guard }
+}
+
+priv fn make_plan(work: Work) -> hemogram.Plan fails { hemogram.Error } {
+    let routes = Vec.new<hemogram.Route>()
+    if work.mode == .Guard { return hemogram.Plan.new(move routes)? }
+    for i in 0u64..work.routes {
+        let name = match work.mode { .Text => "console", .Json => "json", .Queue => "queue", _ => "sink-$i" }
+        let filter = log.Filter.Spec.level(if i < work.outputs && work.mode != .Filter { .Info } else { .Warn })
+        routes.push(hemogram.Route { sink: move name, filter: move filter, keep: ["value"] })
+    }
+    hemogram.Plan.new(move routes)?
+}
+
+priv layer SameDestination(name: str): hemogram.Output needs { hemogram.Output } {
+    fn supports(sink: str) -> bool { hemogram.Output.supports(name) }
+    fn write(sink: str, record: hemogram.ProjectedRecord) -> bool { hemogram.Output.write(name, record) }
+}
+
+priv layer Drain: hemogram_async.Transport needs { hemogram.Output } {
+    fn deliver(sink: str, records: [hemogram.ProjectedRecord], queue: hemogram_async.Queue) -> hemogram_async.Outcomes {
+        let counts = hemogram_async.Outcomes {}
+        for record in records {
+            if hemogram.Output.write("memory", record) { counts.delivered += 1 }
+            else { counts.failed += 1 }
+        }
+        counts
+    }
+}
+
+priv fn queue_work(work: Work, value: str, plan: hemogram.Plan, buffer: hemogram.Memory.Buffer) -> Sample
+    needs { std.Log, std.tasks.Tasks, std.sys.Clock, hemogram.Output, hemogram.Stats, hemogram.Replay, hemogram_async.Transport }
+    fails { hemogram_async.ConfigError, hemogram.UnknownSink } {
+    let capacity = expected(work)
+    let queue = hemogram_async.Queue.new(hemogram_async.Config {
+        max_records: capacity, max_bytes: capacity * (work.bytes + 512),
+        batch_records: 64, batch_bytes: 64 * (work.bytes + 512),
+        flush_interval_ns: 20_000_000, shutdown_budget_ns: 10_000_000_000
+    })?
+    defer queue.close()
+    provide { hemogram_async.Queued("queue", queue), hemogram.Router(plan), Drain } {
+        scope {
+            let start = std.perf.now_ns()
+            let producer = measure(work, value)
+            let worker = fork { queue.run("queue") }
+            let deadline = std.sys.Clock.now() + 10_000_000_000
+            let flushed = queue.flush(deadline)
+            queue.stop(deadline)
+            let joined = worker.join_ok()
+            let elapsed = std.perf.now_ns() - start
+            let stats = queue.stats()
+            let losses = stats.outcomes.total() - stats.outcomes.delivered + stats.offered - stats.admitted
+            if !flushed.complete || !joined || stats.queued_bytes != 0 || stats.in_flight_bytes != 0
+                || stats.admitted != capacity || buffer.stats().retained_records != capacity {
+                return Sample { losses: losses + 1 }
+            }
+            Sample { elapsed, admission: producer.elapsed, records: stats.outcomes.delivered, losses }
+        }
+    }
+}
+
+priv fn run_routed(work: Work, value: str, plan: hemogram.Plan) -> Sample
+    needs { std.Log, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, hemogram.Stats, hemogram.Replay, hemogram.Output,
+            hemogram_async.Transport }
+    fails { hemogram.UnknownSink, hemogram_async.ConfigError } {
+    if work.mode == .Text || work.mode == .Json {
+        return provide { hemogram.Streams(false), hemogram.Router(plan) } {
+            let measured = measure(work, value)
+            measured.losses = hemogram.Stats.failed_writes()
+            measured.records = expected(work) - measured.losses
+            measured
+        }
+    }
+    let capacity = expected(work)
+    let buffer = hemogram.Memory.Buffer.new(capacity, capacity * (work.bytes + 512))
+    defer buffer.close()
+    let measured = if work.mode == .Queue {
+        provide { hemogram.Memory("memory", buffer) } { queue_work(work, value, plan, buffer)? }
+    } else {
+        provide { hemogram.Memory("memory", buffer), SameDestination("memory"), hemogram.Router(plan) } {
+            let measured = measure(work, value)
+            let stats = buffer.stats()
+            measured.records = stats.retained_records
+            measured.losses += hemogram.Stats.failed_writes() + stats.evicted
+            measured
+        }
+    }
+    let actual = buffer.snapshot()
+    for i in 0u64..actual.len() {
+        if !checked_record(actual[i].record, work, i) { measured.losses += 1 }
+        if work.mode == .Span && i % 2 == 1 && actual[i].record.ctx != actual[i - 1].record.ctx { measured.losses += 1 }
+    }
+    measured
+}
+
+priv fn run_direct(work: Work, value: str) -> Sample
+    needs { std.Log, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, log.Stderr.Control } {
+    if work.mode == .Text || work.mode == .Json {
+        let format: log.Stderr.Format = if work.mode == .Json { .Json } else { .Text }
+        return provide { log.Stderr(log.Stderr.Config { format }) } {
+            let measured = measure(work, value)
+            measured.losses = log.Stderr.dropped()
+            measured.records = expected(work) - measured.losses
+            measured
+        }
+    }
+    if work.mode == .Guard { return measure(work, value) }
+    let ring = log.Ring.Buffer.new(expected(work) + 1)
+    defer ring.close()
+    let floor: std.log.Level = if work.mode == .Filter { .Warn } else { .Info }
+    let measured = provide { log.Ring(ring), log.Filter(floor) } { measure(work, value) }
+    let actual = ring.snapshot()
+    measured.records = actual.len()
+    measured.losses += ring.dropped()
+    for i in 0u64..actual.len() {
+        if !checked_record(actual[i], work, i) { measured.losses += 1 }
+        if work.mode == .Span && i % 2 == 1 && actual[i].ctx != actual[i - 1].ctx { measured.losses += 1 }
+    }
+    measured
+}
+
+priv fn number(index: u64) -> u64 needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.sys.Env.arg(index) ?? "")?
+}
+
+priv layer NoOutput: hemogram.Output {
+    fn supports(sink: str) -> bool { false }
+    fn write(sink: str, record: hemogram.ProjectedRecord) -> bool { false }
+}
+
+priv layer NoStreamCounts: log.Stderr.Control {
+    fn dropped() -> u64 { 0u64 }
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, std.Malformed, std.Overflow, hemogram.Error, hemogram.UnknownSink, hemogram_async.ConfigError
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, NoOutput } {
+        let mode: Mode = match std.sys.Env.arg(0) ?? "" {
+            "guard" => .Guard, "filter" => .Filter, "event" => .Event, "text" => .Text, "json" => .Json,
+            "span" => .Span, "queue" => .Queue, _ => { return 2u8 }
+        }
+        let routed = (std.sys.Env.arg(1) ?? "") == "routed"
+        let work = Work { mode, routed, routes: number(2)?, outputs: number(3)?, steps: number(4)?,
+            callers: number(5)?, bytes: number(6)? }
+        let plan = make_plan(work)?
+        let value = std.text.repeat("v", work.bytes)
+        let sample = if routed {
+            provide { hemogram.Router(hemogram.Plan.new([])?), Drain } { run_routed(work, value, plan)? }
+        } else {
+            provide { NoStreamCounts } { run_direct(work, value) }
+        }
+        std.sys.Stdio.write_out("measurement,${sample.elapsed},${sample.admission},${sample.records},${sample.losses}\n")?
+        if sample.records == expected(work) && sample.losses == 0 && sample.elapsed > 0 { 0u8 } else { 1u8 }
+    }
+}

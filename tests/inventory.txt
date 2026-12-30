@@ -15,6 +15,9 @@ hemogram.file output contains partial failures and preserves healthy sinks
 hemogram.hemogram package version
 hemogram.logger derivation is immutable and preserves all five levels
 hemogram.logger null provider disables all levels
+hemogram.model agrees on seeded decisions scopes and ordered views
+hemogram.model minimal namespace boundary
+hemogram.model minimal private property
 hemogram.named JSON files append approved lines across reopen
 hemogram.native and literal targets reach only their selected channel
 hemogram.nested service and request scopes preserve trusted identity
