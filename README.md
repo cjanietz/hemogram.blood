@@ -2,6 +2,8 @@
 
 # Hemogram
 
+[![BloodPkg](https://bloodpkg.org/badge/cjanietz/hemogram.blood.svg)](https://bloodpkg.org/pkg/cjanietz/hemogram.blood/)
+
 Structured logging and channel routing for Blood. Send one event to a terminal and a JSON Lines pipeline with a separate field policy for each destination.
 
 ## Quickstart
